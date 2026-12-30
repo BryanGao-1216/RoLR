@@ -108,7 +108,7 @@ class LiberoDataset(Dataset):
             raise KeyError(
                 f"Reasoning column {self.reasoning_column!r} not found in {root}/meta/info.json features "
                 f"({sorted(getattr(meta, 'features', {}) or {})}). "
-                "Run scripts/merge_reasoning_to_lerobot.py first or pass --use_reasoning false."
+                "Run scripts/annotate.py merge first or pass --use_reasoning false."
             )
         self.cameras = _resolve_cameras(meta, cameras)
         fps = float(meta.fps)

@@ -103,7 +103,7 @@ if [ "$B" = libero ] || [ "$B" = libero_plus ]; then
   fi
   echo "${B^^} eval: ckpt=$CKPT sim=$SIM serve=$SERVE gpus=${GPUS[*]} out=$OUT"
   # Ensure LIBERO config exists and verify simulator imports before spawning parallel ranks.
-  echo N | "$SIM" -c "import sys; sys.path.insert(0, '.'); from rolr.libero.evaluator import _ensure_libero_config; _ensure_libero_config(); import libero.libero.envs.env_wrapper" >/dev/null || {
+  echo N | "$SIM" -c "import sys; sys.path.insert(0, '.'); from policy.evaluator import _ensure_libero_config; _ensure_libero_config(); import libero.libero.envs.env_wrapper" >/dev/null || {
     echo "ERROR: Failed to import LIBERO/robosuite in $SIM. If you see a NumPy 2 ABI error, run: pip install 'numpy==1.26.4' in that env." >&2
     exit 1
   }

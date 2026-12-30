@@ -27,9 +27,9 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP, Qwen3RMSNorm, Qwe
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from rolr.libero import collator as libero_collator, model as libero_model  # noqa: E402
-from rolr.libero.dataset import LiberoDataset  # noqa: E402
-from rolr.libero.trainer import LiberoArguments, parse_args_and_config  # noqa: E402
+from policy import collator as libero_collator, model as libero_model  # noqa: E402
+from policy.dataset import LiberoDataset  # noqa: E402
+from policy.trainer import LiberoArguments, parse_args_and_config  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger: logging.Logger = logging.getLogger("train_dflash")

@@ -27,10 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import torch  # noqa: E402
 from PIL import Image  # noqa: E402
-from rolr.libero import plan_codec  # noqa: E402
-from rolr.libero.ipc import recv_msg, send_msg  # noqa: E402
-from rolr.libero.lm_head_prune import install as prune_lm_head  # noqa: E402
-from rolr.libero.model import allowed_token_ids, PIXELS  # noqa: E402
+from policy import plan_codec  # noqa: E402
+from policy.ipc import recv_msg, send_msg  # noqa: E402
+from policy.lm_head_prune import install as prune_lm_head  # noqa: E402
+from policy.model import allowed_token_ids, PIXELS  # noqa: E402
 from transformers import AutoProcessor  # noqa: E402
 from vllm import LLM, SamplingParams  # noqa: E402
 from vllm.sampling_params import RequestOutputKind, StructuredOutputsParams  # noqa: E402

@@ -24,10 +24,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from rolr.libero.collator import Collator  # noqa: E402
-from rolr.libero.dataset import LiberoDataset  # noqa: E402
-from rolr.libero.model import load_model, load_processor  # noqa: E402
-from rolr.libero.trainer import LiberoArguments, parse_args_and_config, resolve_resume, RolrTrainer  # noqa: E402
+from policy.collator import Collator  # noqa: E402
+from policy.dataset import LiberoDataset  # noqa: E402
+from policy.model import load_model, load_processor  # noqa: E402
+from policy.trainer import LiberoArguments, parse_args_and_config, resolve_resume, RolrTrainer  # noqa: E402
 from transformers import TrainingArguments  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")

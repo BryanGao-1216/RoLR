@@ -1,23 +1,33 @@
-"""Lightweight native PyTorch LoRA (FSDP2-friendly, zero peft/bitsandbytes dependency) + CPU safetensors merger."""
+"""Native PyTorch LoRA (FSDP2-friendly, zero peft/bitsandbytes dependency), SFT trainer, and CPU safetensors merger."""
 
 from __future__ import annotations
 
+import argparse
+import gc
 import json
 import logging
 import math
+import os
 import shutil
+import time
 from pathlib import Path
 from typing import Iterable
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from torch.utils.data import DataLoader, DistributedSampler
+from transformers import AutoModelForImageTextToText, AutoProcessor
+
+from .common import PIXELS
+from .mode_b import AnnotatorCollator, KeyframeSFTDataset, response_only_loss
 
 logger = logging.getLogger(__name__)
 
-# Covers both full_attention (q/k/v/o), linear_attention GatedDeltaNet (in_proj_qkv/z, out_proj), and MLP.
+# Covers full_attention (q/k/v/o), linear_attention GatedDeltaNet (in_proj_qkv/z, out_proj), and MLP.
 DEFAULT_QWEN35_LORA_TARGETS = (
     "q_proj",
     "k_proj",
@@ -176,7 +186,6 @@ def merge_lora_to_hf(base_model_dir: str | Path, adapter_dir: str | Path, output
     scaling = float(cfg["scaling"])
     lora_state = load_file(str(ad / "lora_adapter.safetensors"))
 
-    # Group pairs: "<module_path>.lora_A" & "<module_path>.lora_B" -> base key "<module_path>.weight"
     deltas: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     for k, v in lora_state.items():
         if k.endswith(".lora_A"):
@@ -186,7 +195,6 @@ def merge_lora_to_hf(base_model_dir: str | Path, adapter_dir: str | Path, output
                 raise KeyError(f"Missing {b_key} for {k}")
             deltas[prefix + ".weight"] = (v, lora_state[b_key])
 
-    # Copy non-weight files (config, tokenizer, chat_template, preprocessor, index, etc.)
     for p in base.iterdir():
         if p.is_file() and not p.name.endswith(".safetensors"):
             shutil.copy2(p, out / p.name)
@@ -198,7 +206,6 @@ def merge_lora_to_hf(base_model_dir: str | Path, adapter_dir: str | Path, output
     merged_keys: set[str] = set()
     for shard in shards:
         tensors: dict[str, torch.Tensor] = {}
-        metadata: dict[str, str] | None = None
         with safe_open(str(shard), framework="pt", device="cpu") as f:
             metadata = f.metadata()
             for key in f.keys():
@@ -216,3 +223,208 @@ def merge_lora_to_hf(base_model_dir: str | Path, adapter_dir: str | Path, output
     if unmatched:
         raise RuntimeError(f"Some LoRA keys did not match any base safetensors key: {unmatched[:8]}")
     logger.info("Merged %d LoRA matrices into %s (vLLM-ready canonical safetensors)", len(merged_keys), out)
+
+
+def _apply_fsdp2(model: nn.Module, device: torch.device) -> None:
+    """Shard frozen BF16 base weights + LoRA adapters across GPUs via PyTorch FSDP2."""
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    for block in model.model.visual.blocks:
+        fully_shard(block, mp_policy=mp)
+    for layer in model.model.language_model.layers:
+        fully_shard(layer, mp_policy=mp)
+    fully_shard(model.lm_head, mp_policy=mp)
+    fully_shard(model, mp_policy=mp)
+    model.to(device)
+
+
+def run_lora_training(args: argparse.Namespace) -> None:
+    """Entry point for `scripts/annotate.py train-lora`."""
+    if args.merge_only:
+        if not args.merge_out:
+            raise ValueError("--merge_out must be set with --merge_only")
+        merge_lora_to_hf(args.base_model, args.output_dir, args.merge_out)
+        return
+
+    ddp = "RANK" in os.environ
+    if ddp:
+        dist.init_process_group("nccl")
+    rank = dist.get_rank() if ddp else 0
+    world = dist.get_world_size() if ddp else 1
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+    torch.manual_seed(args.seed + rank)
+
+    processor = AutoProcessor.from_pretrained(
+        args.base_model,
+        padding_side="right",
+        size={"shortest_edge": PIXELS, "longest_edge": PIXELS},
+    )
+    processor.tokenizer.padding_side = "right"
+
+    dataset = KeyframeSFTDataset(args.dataset, args.keyframes)
+    if rank == 0:
+        logger.info("Loaded %d Stage 1 keyframe training samples from %s", len(dataset), args.keyframes)
+
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, shuffle=True, seed=args.seed) if ddp else None
+    loader = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        collate_fn=AnnotatorCollator(processor),
+        num_workers=args.num_workers,
+        drop_last=True,
+        persistent_workers=args.num_workers > 0,
+    )
+
+    model = AutoModelForImageTextToText.from_pretrained(
+        args.base_model, dtype=torch.bfloat16, attn_implementation="sdpa", low_cpu_mem_usage=True
+    )
+    include_merger = not args.no_vision_merger_lora
+    inject_lora(
+        model,
+        target_modules=DEFAULT_QWEN35_LORA_TARGETS,
+        r=args.lora_r,
+        alpha=args.lora_alpha,
+        dropout=args.lora_dropout,
+        include_vision_merger=include_merger,
+    )
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    if hasattr(model, "enable_input_require_grads"):
+        model.enable_input_require_grads()
+
+    if ddp and world > 1:
+        _apply_fsdp2(model, device)
+    else:
+        model = model.to(device)
+
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(
+        trainable_params, lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95)
+    )
+
+    steps_per_epoch = max(1, len(loader) // args.grad_accum)
+    total_steps = args.max_steps if args.max_steps > 0 else steps_per_epoch * args.epochs
+    warmup_steps = max(1, int(total_steps * args.warmup_ratio))
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = min(1.0, float(step - warmup_steps) / max(1, total_steps - warmup_steps))
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    swan = None
+    if rank == 0 and args.swanlab_project:
+        import swanlab
+
+        swan = swanlab
+        swan.init(project=args.swanlab_project, experiment_name=args.run_name, config=vars(args))
+
+    if rank == 0:
+        logger.info(
+            "Starting LoRA SFT: world=%d, micro_bs=%d, grad_accum=%d (global_bs=%d), epochs=%d, total_steps=%d",
+            world,
+            args.batch_size,
+            args.grad_accum,
+            world * args.batch_size * args.grad_accum,
+            args.epochs,
+            total_steps,
+        )
+
+    model.train()
+    global_step = micro_step = 0
+    accum_loss = 0.0
+    t0 = time.time()
+
+    for epoch in range(args.epochs):
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        for batch in loader:
+            batch = {k: v.to(device, non_blocking=True) if torch.is_tensor(v) else v for k, v in batch.items()}
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = response_only_loss(model, batch)
+            (loss / args.grad_accum).backward()
+            accum_loss += float(loss.detach().item())
+            micro_step += 1
+
+            if micro_step % args.grad_accum == 0:
+                grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, args.max_grad_norm)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                global_step += 1
+
+                avg_loss = accum_loss / args.grad_accum
+                accum_loss = 0.0
+                if ddp:
+                    lt = torch.tensor([avg_loss], device=device)
+                    dist.all_reduce(lt, op=dist.ReduceOp.AVG)
+                    avg_loss = float(lt.item())
+
+                if rank == 0 and (global_step % args.log_every == 0 or global_step == 1 or global_step == total_steps):
+                    gn = float(grad_norm.full_tensor().item()) if hasattr(grad_norm, "full_tensor") else float(grad_norm)
+                    lr_now = scheduler.get_last_lr()[0]
+                    peak_gb = torch.cuda.max_memory_allocated(device) / (1024**3)
+                    logger.info(
+                        "step %d/%d (ep %.2f) loss=%.4f grad_norm=%.2f lr=%.2e peak_vram=%.2fGB elapsed=%.1fs",
+                        global_step,
+                        total_steps,
+                        epoch + (micro_step % len(loader)) / max(1, len(loader)),
+                        avg_loss,
+                        gn,
+                        lr_now,
+                        peak_gb,
+                        time.time() - t0,
+                    )
+                    if swan is not None:
+                        swan.log({"train/loss": avg_loss, "train/lr": lr_now, "train/grad_norm": gn}, step=global_step)
+
+                if args.save_every > 0 and global_step % args.save_every == 0:
+                    save_lora_adapter(
+                        model,
+                        Path(args.output_dir) / f"checkpoint-{global_step}",
+                        base_model=args.base_model,
+                        r=args.lora_r,
+                        alpha=args.lora_alpha,
+                        dropout=args.lora_dropout,
+                        target_modules=DEFAULT_QWEN35_LORA_TARGETS,
+                        include_vision_merger=include_merger,
+                        is_rank0=(rank == 0),
+                    )
+                if global_step >= total_steps:
+                    break
+        if global_step >= total_steps:
+            break
+
+    save_lora_adapter(
+        model,
+        args.output_dir,
+        base_model=args.base_model,
+        r=args.lora_r,
+        alpha=args.lora_alpha,
+        dropout=args.lora_dropout,
+        target_modules=DEFAULT_QWEN35_LORA_TARGETS,
+        include_vision_merger=include_merger,
+        is_rank0=(rank == 0),
+    )
+
+    if ddp:
+        dist.barrier()
+    del model, optimizer, scheduler
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    if rank == 0 and args.merge_out:
+        logger.info("Merging LoRA adapter into standalone vLLM-ready model at %s ...", args.merge_out)
+        merge_lora_to_hf(args.base_model, args.output_dir, args.merge_out)
+        if swan is not None:
+            swan.finish()
+
+    if ddp:
+        dist.barrier()
+        dist.destroy_process_group()

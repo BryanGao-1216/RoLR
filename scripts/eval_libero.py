@@ -164,7 +164,7 @@ def summarize(log_dir: str, suites: list[str], task_classification: str | None =
     out["latency"] = latency(timings)
     steps = [s for f in Path(log_dir).glob("*/*/results.json") for s in json.loads(f.read_text()).get("steps", [])]
     if steps:
-        from rolr.libero.evaluator import CONTROL_HZ
+        from policy.evaluator import CONTROL_HZ
 
         rates = [CONTROL_HZ * s[0] / (s[0] + s[1]) for s in steps if s[0] + s[1]]
         motion, hold = sum(s[0] for s in steps), sum(s[1] for s in steps)
@@ -177,8 +177,8 @@ def summarize(log_dir: str, suites: list[str], task_classification: str | None =
 
 def main() -> None:
     args = parse_args()
-    from rolr.libero.evaluator import Episode, make_env, MAX_STEPS, suite_tasks
-    from rolr.libero.ipc import PlanClient
+    from policy.evaluator import Episode, make_env, MAX_STEPS, suite_tasks
+    from policy.ipc import PlanClient
 
     import numpy as np
 

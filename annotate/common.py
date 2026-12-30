@@ -1,10 +1,11 @@
-"""LeRobot v3 episode loading, hybrid keyframe extraction, and dual-view image stitching."""
+"""Shared utilities for LIBERO v3 reading, hybrid keyframe extraction, text auditing, and JSONL I/O."""
 
 from __future__ import annotations
 
 import base64
 import io
 import json
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,61 @@ from PIL import Image, ImageDraw
 
 EXTERNAL_CAM = "observation.images.image"
 WRIST_CAM = "observation.images.image2"
+DEFAULT_DATASET_DIR = "/home/gaowenbin/workspace/datasets/libero"
+PIXELS = 256 * 256
+
+# Shared physical-consistency and formatting regexes (used by both Mode A and Mode B auditors).
+HOLDING_RE = re.compile(
+    r"(?<!\bnot\s)(?<!\bno longer\s)\b("
+    r"(is|now|currently)\s+(holding|gripping|grasping|carrying|securing)"
+    r"|has\s+(grasped|closed\s+around|closed\s+on|secured)"
+    r"|closed\s+gripper"
+    r"|carry\s+the\s+(grasped|held)"
+    r"|transport\s+the\s+(grasped|held)"
+    r"|gripped)\b",
+    re.IGNORECASE,
+)
+FRAME_NUM_RE = re.compile(r"\b(frame|keyframe|step)\s+\d+\b", re.IGNORECASE)
+NUMERIC_RE = re.compile(r"\b\d+(\.\d+)?\s*(mm|cm|m|deg|degrees|steps|hz)\b", re.IGNORECASE)
+
+
+def clean_think_text(raw: Any) -> str:
+    """Strip outer/stray <think> tags and normalize whitespace to a single line."""
+    text = re.sub(r"</?think>", "", str(raw), flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def load_jsonl_by_episode(path: str | Path) -> dict[int, dict[str, Any]]:
+    """Read an episode-keyed JSONL file into {episode_index: record} (latest entry wins)."""
+    records: dict[int, dict[str, Any]] = {}
+    p = Path(path)
+    if not p.is_file():
+        return records
+    with open(p, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                records[int(rec["episode_index"])] = rec
+            except Exception:
+                continue
+    return records
+
+
+def parse_episode_ids(episodes_arg: str, available_ids: list[int], limit: int = 0) -> list[int]:
+    """Resolve optional comma-separated `--episodes` and `--limit` against available episode IDs."""
+    ids = [int(x.strip()) for x in episodes_arg.split(",") if x.strip()] if episodes_arg else list(available_ids)
+    return ids[:limit] if limit > 0 else ids
+
+
+def word_len_summary(word_lens: list[int]) -> dict[str, int]:
+    """Return min/median/max summary dict for a list of word counts."""
+    if not word_lens:
+        return {"min": 0, "median": 0, "max": 0}
+    s = sorted(word_lens)
+    return {"min": s[0], "median": s[len(s) // 2], "max": s[-1]}
 
 
 @dataclass
@@ -129,8 +185,7 @@ def _debounced_gripper_switches(actions: np.ndarray, min_hold: int = 3, min_gap:
             new_val = int(grip[i])
             end = min(n, i + min_hold)
             if np.all(grip[i:end] == new_val) and (i - last_t) >= min_gap:
-                event = "grasp" if new_val == 1 else "release"
-                switches.append((i, event))
+                switches.append((i, "grasp" if new_val == 1 else "release"))
                 cur = new_val
                 last_t = i
                 i = end
@@ -173,7 +228,6 @@ def extract_keyframes(
         if 0 < t < n - 1:
             events[t] = ev
 
-    # Add kinematic waypoints for 0-switch trajectories (e.g. drawer/push tasks) or very long segments.
     force_split = len(switches) == 0
     cuts = sorted(events.keys())
     to_check = list(zip(cuts[:-1], cuts[1:]))
@@ -225,7 +279,6 @@ def decode_video_frames(video_path: Path, from_ts: float, frame_indices: list[in
         stream.thread_type = "NONE"
         tb = float(stream.time_base)
 
-        # Seek once to first target and scan forward (all targets are in one short episode <= 50s).
         start_pts = max(0, int((targets[0] - 0.1) / tb))
         container.seek(start_pts, stream=stream, backward=True)
 
@@ -245,7 +298,6 @@ def decode_video_frames(video_path: Path, from_ts: float, frame_indices: list[in
             if target_i >= len(targets):
                 break
 
-        # Safeguard if final frame timestamp rounds slightly past last decoded frame.
         while len(images) < len(targets):
             if last_img is None:
                 raise RuntimeError(f"Failed to decode frames {frame_indices} from {video_path}")
