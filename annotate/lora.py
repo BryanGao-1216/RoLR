@@ -264,7 +264,9 @@ def run_lora_training(args: argparse.Namespace) -> None:
     )
     processor.tokenizer.padding_side = "right"
 
-    dataset = KeyframeSFTDataset(args.dataset, args.keyframes)
+    splits_arg = getattr(args, "splits", "") or ""
+    splits_list = [s.strip() for s in splits_arg.split(",") if s.strip()] or None
+    dataset = KeyframeSFTDataset(args.dataset, args.keyframes, splits=splits_list)
     if rank == 0:
         logger.info("Loaded %d Stage 1 keyframe training samples from %s", len(dataset), args.keyframes)
 

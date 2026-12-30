@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
@@ -23,14 +22,17 @@ from transformers import AutoProcessor
 
 from .common import (
     FRAME_NUM_RE,
-    HOLDING_RE,
     NUMERIC_RE,
     PIXELS,
-    LiberoV3Reader,
+    EpisodeMeta,
+    MultiSplitV3Reader,
+    claims_holding,
     clean_think_text,
-    decode_video_frames,
-    load_jsonl_by_episode,
-    parse_episode_ids,
+    decode_episode_views,
+    gripper_status_series,
+    is_all_open_gripper,
+    load_jsonl_by_key,
+    parse_episode_keys,
     word_len_summary,
 )
 
@@ -43,6 +45,17 @@ FRAME_SYSTEM_PROMPT = (
     "paragraph (25-60 words, plain text, no tags, no bullet points, no numbers or frame indices). "
     "Describe the current spatial scene and robot/gripper state accurately from both views, strictly obey "
     "the ground-truth gripper state and locked subgoal, and never hallucinate unrelated objects. "
+    "Start with 'This is the initial frame.' ONLY when phase is 'initial'; never mention 'initial frame' otherwise."
+)
+
+ROBOTWIN_FRAME_SYSTEM_PROMPT = (
+    "You are a dual-arm embodied robotics reasoning annotator for a bimanual ALOHA robot. Given the Head camera "
+    "view (Picture 1), the Left Wrist camera view (Picture 2), the Right Wrist camera view (Picture 3), the global "
+    "task instruction, the current physical phase, the ground-truth left/right gripper state (L:OPEN/CLOSED, "
+    "R:OPEN/CLOSED), and the locked stage subgoal, write ONE concise English reasoning paragraph (25-65 words, "
+    "plain text, no tags, no bullet points, no numeric units or frame indices). Describe the current table scene "
+    "and both arms' states accurately from all three views, strictly obey the ground-truth left/right gripper state "
+    "and locked subgoal, and never hallucinate unrelated objects. "
     "Start with 'This is the initial frame.' ONLY when phase is 'initial'; never mention 'initial frame' otherwise."
 )
 
@@ -63,16 +76,19 @@ def build_frame_messages(
     gripper: str,
     subgoal: str,
     target_think: str | None = None,
+    *,
+    embodiment: str = "libero",
+    num_images: int | None = None,
 ) -> list[dict[str, Any]]:
+    is_rt = embodiment == "robotwin"
+    n_imgs = num_images if num_images is not None else (3 if is_rt else 2)
+    sys_prompt = ROBOTWIN_FRAME_SYSTEM_PROMPT if is_rt else FRAME_SYSTEM_PROMPT
     msgs: list[dict[str, Any]] = [
-        {"role": "system", "content": [{"type": "text", "text": FRAME_SYSTEM_PROMPT}]},
+        {"role": "system", "content": [{"type": "text", "text": sys_prompt}]},
         {
             "role": "user",
-            "content": [
-                {"type": "image"},
-                {"type": "image"},
-                {"type": "text", "text": build_frame_user_text(task, phase, gripper, subgoal)},
-            ],
+            "content": [{"type": "image"} for _ in range(n_imgs)]
+            + [{"type": "text", "text": build_frame_user_text(task, phase, gripper, subgoal)}],
         },
     ]
     if target_think is not None:
@@ -84,11 +100,12 @@ def phase_for_keyframe(event: str) -> str:
     return event if event in ("initial", "final") else "in-progress"
 
 
-def audit_frame_think(think: str, *, phase: str, gripper: str) -> list[str]:
+def audit_frame_think(think: str, *, phase: str, gripper: str, embodiment: str = "libero") -> list[str]:
     """Check physical consistency and formatting of a single generated Mode B frame reasoning."""
     errs: list[str] = []
+    max_words = 105 if embodiment == "robotwin" else 95
     words = think.split()
-    if len(words) < 12 or len(words) > 95:
+    if len(words) < 12 or len(words) > max_words:
         errs.append(f"word_count={len(words)}")
     if FRAME_NUM_RE.search(think):
         errs.append("mentions_frame_number")
@@ -96,13 +113,14 @@ def audit_frame_think(think: str, *, phase: str, gripper: str) -> list[str]:
         errs.append("mentions_units")
     if phase != "initial" and "initial frame" in think.lower():
         errs.append("false_initial_frame")
-    if gripper == "OPEN" and HOLDING_RE.search(think):
+    if is_all_open_gripper(gripper) and claims_holding(think):
         errs.append("open_claims_holding")
     return errs
 
 
 @dataclass
 class KeyframeSample:
+    split: str
     episode_index: int
     frame_index: int
     task: str
@@ -110,19 +128,37 @@ class KeyframeSample:
     gripper: str
     subgoal: str
     think: str
+    embodiment: str
 
 
 class KeyframeSFTDataset(Dataset):
-    """Dataset of Stage 1 cloud-annotated keyframes for LoRA fine-tuning a local Qwen3.5-9B annotator."""
+    """Dataset of Stage 1 cloud-annotated keyframes (single- or multi-split) for local 9B LoRA SFT."""
 
-    def __init__(self, dataset_root: str | Path, keyframes_jsonl: str | Path) -> None:
-        self.reader = LiberoV3Reader(dataset_root)
+    def __init__(
+        self,
+        dataset_root: str | Path,
+        keyframes_jsonl: str | Path,
+        splits: list[str] | None = None,
+    ) -> None:
+        self.reader = MultiSplitV3Reader(dataset_root, splits=splits)
+        self.embodiment = self.reader.embodiment
+        self.num_images = len(self.reader.cameras)
         self.samples: list[KeyframeSample] = []
-        for ep_id, rec in sorted(load_jsonl_by_episode(keyframes_jsonl).items()):
+        single_name = self.reader.root.name if not self.reader.is_multi_split else None
+        for (split, ep_id), rec in sorted(load_jsonl_by_key(keyframes_jsonl).items()):
+            # Allow matching either `--dataset .../robotwin2.0` (split='clean') or `.../robotwin2.0/clean` (split='')
+            if split in self.reader.readers:
+                mapped_split = split
+            elif single_name is not None and split == single_name:
+                mapped_split = ""
+            else:
+                continue
             task = str(rec["task"])
+            emb = str(rec.get("embodiment") or self.embodiment)
             for kf in rec["keyframes"]:
                 self.samples.append(
                     KeyframeSample(
+                        split=mapped_split,
                         episode_index=ep_id,
                         frame_index=int(kf["frame_index"]),
                         task=task,
@@ -130,6 +166,7 @@ class KeyframeSFTDataset(Dataset):
                         gripper=str(kf["gripper"]),
                         subgoal=str(kf["subgoal"]),
                         think=clean_think_text(kf["think"]),
+                        embodiment=emb,
                     )
                 )
 
@@ -138,11 +175,18 @@ class KeyframeSFTDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         s = self.samples[idx]
-        ep = self.reader.load_episode(s.episode_index)
-        ext_img = decode_video_frames(ep.ext_video_path, ep.ext_from_ts, [s.frame_index], ep.fps)[0]
-        wrist_img = decode_video_frames(ep.wrist_video_path, ep.wrist_from_ts, [s.frame_index], ep.fps)[0]
-        messages = build_frame_messages(s.task, s.phase, s.gripper, s.subgoal, target_think=s.think)
-        return {"messages": messages, "images": [ext_img, wrist_img], "target": s.think}
+        ep = self.reader.load_episode((s.split, s.episode_index))
+        images = decode_episode_views(ep, [s.frame_index])[0]
+        messages = build_frame_messages(
+            s.task,
+            s.phase,
+            s.gripper,
+            s.subgoal,
+            target_think=s.think,
+            embodiment=s.embodiment,
+            num_images=len(images),
+        )
+        return {"messages": messages, "images": images, "target": s.think}
 
 
 class AnnotatorCollator:
@@ -219,19 +263,30 @@ def response_only_loss(model: nn.Module, inputs: dict[str, torch.Tensor]) -> tor
 
 
 class VLLMRunner:
-    def __init__(self, model_dir: str, tp: int, gpu_mem: float, max_new_tokens: int) -> None:
+    def __init__(
+        self,
+        model_dir: str,
+        tp: int,
+        gpu_mem: float,
+        max_new_tokens: int,
+        *,
+        num_images: int = 2,
+        embodiment: str = "libero",
+    ) -> None:
         os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
         from vllm import LLM, SamplingParams
 
+        self.num_images = num_images
+        self.embodiment = embodiment
         size = {"shortest_edge": PIXELS, "longest_edge": PIXELS}
         self.processor = AutoProcessor.from_pretrained(model_dir, size=size)
         self.llm = LLM(
             model=model_dir,
             dtype="bfloat16",
             tensor_parallel_size=tp,
-            max_model_len=1024,
+            max_model_len=1536 if num_images >= 3 else 1024,
             gpu_memory_utilization=gpu_mem,
-            limit_mm_per_prompt={"image": 2},
+            limit_mm_per_prompt={"image": num_images},
             mm_processor_kwargs={"size": size},
             seed=0,
         )
@@ -240,7 +295,14 @@ class VLLMRunner:
     def generate_batch(self, items: list[dict[str, Any]]) -> list[str]:
         requests = []
         for it in items:
-            msgs = build_frame_messages(it["task"], it["phase"], it["gripper"], it["subgoal"])
+            msgs = build_frame_messages(
+                it["task"],
+                it["phase"],
+                it["gripper"],
+                it["subgoal"],
+                embodiment=self.embodiment,
+                num_images=self.num_images,
+            )
             prompt = self.processor.apply_chat_template(
                 msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False, add_vision_id=True
             )
@@ -250,9 +312,18 @@ class VLLMRunner:
 
 
 class TransformersRunner:
-    def __init__(self, model_dir: str, max_new_tokens: int) -> None:
+    def __init__(
+        self,
+        model_dir: str,
+        max_new_tokens: int,
+        *,
+        num_images: int = 2,
+        embodiment: str = "libero",
+    ) -> None:
         from transformers import AutoModelForImageTextToText
 
+        self.num_images = num_images
+        self.embodiment = embodiment
         size = {"shortest_edge": PIXELS, "longest_edge": PIXELS}
         self.processor = AutoProcessor.from_pretrained(model_dir, padding_side="left", size=size)
         self.processor.tokenizer.padding_side = "left"
@@ -264,7 +335,14 @@ class TransformersRunner:
     def generate_batch(self, items: list[dict[str, Any]]) -> list[str]:
         texts = [
             self.processor.apply_chat_template(
-                build_frame_messages(it["task"], it["phase"], it["gripper"], it["subgoal"]),
+                build_frame_messages(
+                    it["task"],
+                    it["phase"],
+                    it["gripper"],
+                    it["subgoal"],
+                    embodiment=self.embodiment,
+                    num_images=self.num_images,
+                ),
                 tokenize=False,
                 add_generation_prompt=True,
                 enable_thinking=False,
@@ -282,13 +360,13 @@ class TransformersRunner:
 
 
 def plan_episode_frames(
-    ep_rec: dict[str, Any], actions: np.ndarray, stride: int
+    ep_rec: dict[str, Any], ep: EpisodeMeta, stride: int
 ) -> tuple[dict[int, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Partition an episode into fixed Stage 1 keyframes and intermediate frames to infer."""
     length = int(ep_rec["length"])
     task = str(ep_rec["task"])
     kfs = sorted(ep_rec["keyframes"], key=lambda x: int(x["frame_index"]))
-    grip = np.where(actions[:, -1] > 0, "CLOSED", "OPEN")
+    grip = gripper_status_series(ep)
 
     kf_by_frame = {int(kf["frame_index"]): kf for kf in kfs}
     query_specs: list[dict[str, Any]] = []
@@ -339,15 +417,16 @@ def plan_episode_frames(
     return kf_by_frame, query_specs, frame_plan
 
 
-def export_mode_b_parquet(episodes_jsonl: Path, output_parquet: Path, report_json: Path) -> dict[str, Any]:
+def _export_split_mode_b(
+    split_records: dict[int, dict[str, Any]], output_parquet: Path
+) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     stats_source: Counter[str] = Counter()
     audit_fallbacks = 0
     word_lens: list[int] = []
-    records = load_jsonl_by_episode(episodes_jsonl)
 
-    for ep_id in sorted(records):
-        rec = records[ep_id]
+    for ep_id in sorted(split_records):
+        rec = split_records[ep_id]
         task_index = int(rec["task_index"])
         audit_fallbacks += int(rec.get("fallbacks", 0))
         for fr in rec["frames"]:
@@ -373,14 +452,50 @@ def export_mode_b_parquet(episodes_jsonl: Path, output_parquet: Path, report_jso
     output_parquet.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(output_parquet, index=False)
 
-    summary = {
-        "episodes": len(records),
+    return {
+        "episodes": len(split_records),
         "total_frames": len(df),
         "sources": dict(stats_source),
         "audit_fallbacks": audit_fallbacks,
         "think_word_len": word_len_summary(word_lens),
         "output_parquet": str(output_parquet),
     }
+
+
+def export_mode_b_parquet(
+    episodes_jsonl: Path,
+    out_dir: Path,
+    report_json: Path,
+    *,
+    embodiment: str = "libero",
+) -> dict[str, Any]:
+    records_by_key = load_jsonl_by_key(episodes_jsonl)
+    by_split: dict[str, dict[int, dict[str, Any]]] = {}
+    for (split, ep_id), rec in records_by_key.items():
+        by_split.setdefault(split, {})[ep_id] = rec
+
+    prefix = "robotwin" if embodiment == "robotwin" else "libero"
+    if list(by_split.keys()) == [""]:
+        summary = _export_split_mode_b(by_split[""], out_dir / f"{prefix}_reasoning_mode_b.parquet")
+    else:
+        split_summaries: dict[str, Any] = {}
+        total_eps = total_frames = total_fb = 0
+        for sp in sorted(by_split):
+            sp_name = sp or "default"
+            pq_path = out_dir / sp_name / f"{prefix}_reasoning_mode_b.parquet"
+            s = _export_split_mode_b(by_split[sp], pq_path)
+            split_summaries[sp_name] = s
+            total_eps += s["episodes"]
+            total_frames += s["total_frames"]
+            total_fb += s["audit_fallbacks"]
+        summary = {
+            "embodiment": embodiment,
+            "episodes": total_eps,
+            "total_frames": total_frames,
+            "audit_fallbacks": total_fb,
+            "splits": split_summaries,
+        }
+
     report_json.write_text(json.dumps(summary, indent=2))
     return summary
 
@@ -391,56 +506,90 @@ def run_mode_b_inference(args: argparse.Namespace) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     ep_jsonl = out_dir / "mode_b_episodes.jsonl"
 
+    splits_arg = getattr(args, "splits", "") or ""
+    splits_list = [s.strip() for s in splits_arg.split(",") if s.strip()] or None
+    reader = MultiSplitV3Reader(args.dataset, splits=splits_list)
+
     if not args.export_only:
-        reader = LiberoV3Reader(args.dataset)
-        kf_recs = load_jsonl_by_episode(args.keyframes)
-        target_ids = parse_episode_ids(args.episodes, sorted(kf_recs.keys()), args.limit)
-        done_ids = set(load_jsonl_by_episode(ep_jsonl).keys())
-        pending = [i for i in target_ids if i not in done_ids and i in kf_recs]
+        raw_kf_recs = load_jsonl_by_key(args.keyframes)
+        # Allow matching either `--dataset .../robotwin2.0` (split='clean') or `.../robotwin2.0/clean` (split='')
+        kf_recs: dict[tuple[str, int], dict[str, Any]] = {}
+        single_name = reader.root.name if not reader.is_multi_split else None
+        for (sp, ep_id), rec in raw_kf_recs.items():
+            if sp in reader.readers:
+                kf_recs[(sp, ep_id)] = rec
+            elif single_name is not None and sp == single_name:
+                kf_recs[("", ep_id)] = rec
+        avail_keys = [k for k in reader.episode_keys if k in kf_recs]
+        target_keys = parse_episode_keys(
+            args.episodes,
+            avail_keys,
+            splits_arg=splits_arg,
+            limit=args.limit,
+            limit_per_split=getattr(args, "limit_per_split", 0),
+        )
+        done_keys = set(load_jsonl_by_key(ep_jsonl).keys())
+        pending = [k for k in target_keys if k not in done_keys and k in kf_recs]
 
         logger.info(
-            "Mode B inference: model=%s backend=%s total=%d done=%d pending=%d stride=%d batch_size=%d",
+            "Mode B inference: embodiment=%s splits=%s model=%s backend=%s total=%d done=%d pending=%d stride=%d bs=%d",
+            reader.embodiment,
+            reader.split_names,
             args.model,
             args.backend,
-            len(target_ids),
-            len(target_ids) - len(pending),
+            len(target_keys),
+            len(target_keys) - len(pending),
             len(pending),
             args.stride,
             args.batch_size,
         )
 
         if pending:
+            num_images = len(reader.cameras)
             runner: Any = (
-                VLLMRunner(args.model, args.tp, args.gpu_mem, args.max_new_tokens)
+                VLLMRunner(
+                    args.model,
+                    args.tp,
+                    args.gpu_mem,
+                    args.max_new_tokens,
+                    num_images=num_images,
+                    embodiment=reader.embodiment,
+                )
                 if args.backend == "vllm"
-                else TransformersRunner(args.model, args.max_new_tokens)
+                else TransformersRunner(
+                    args.model,
+                    args.max_new_tokens,
+                    num_images=num_images,
+                    embodiment=reader.embodiment,
+                )
             )
             t0 = time.time()
             total_inferred = total_fallbacks = 0
 
             with open(ep_jsonl, "a", encoding="utf-8") as f_out:
-                pbar = tqdm(pending, desc="Mode B episodes")
-                for ep_id in pbar:
-                    ep_rec = kf_recs[ep_id]
-                    ep = reader.load_episode(ep_id)
-                    kf_by_frame, query_specs, frame_plan = plan_episode_frames(ep_rec, ep.actions, args.stride)
+                pbar = tqdm(pending, desc=f"Mode B ({reader.embodiment})")
+                for ep_key in pbar:
+                    ep_rec = kf_recs[ep_key]
+                    ep = reader.load_episode(ep_key)
+                    kf_by_frame, query_specs, frame_plan = plan_episode_frames(ep_rec, ep, args.stride)
 
                     generated_by_frame: dict[int, str] = {}
                     ep_fallbacks = 0
 
                     if query_specs:
                         q_fidxs = [q["frame_index"] for q in query_specs]
-                        ext_imgs = decode_video_frames(ep.ext_video_path, ep.ext_from_ts, q_fidxs, ep.fps)
-                        wrist_imgs = decode_video_frames(ep.wrist_video_path, ep.wrist_from_ts, q_fidxs, ep.fps)
-                        for q, e_img, w_img in zip(query_specs, ext_imgs, wrist_imgs):
-                            q["images"] = [e_img, w_img]
+                        per_frame_views = decode_episode_views(ep, q_fidxs)
+                        for q, imgs in zip(query_specs, per_frame_views):
+                            q["images"] = imgs
 
                         for start in range(0, len(query_specs), args.batch_size):
                             chunk = query_specs[start : start + args.batch_size]
                             raw_outs = runner.generate_batch(chunk)
                             for q, raw_txt in zip(chunk, raw_outs):
                                 cleaned = clean_think_text(raw_txt)
-                                if not audit_frame_think(cleaned, phase=q["phase"], gripper=q["gripper"]):
+                                if not audit_frame_think(
+                                    cleaned, phase=q["phase"], gripper=q["gripper"], embodiment=ep.embodiment
+                                ):
                                     generated_by_frame[q["frame_index"]] = cleaned
                                 else:
                                     prev_valid = [
@@ -478,19 +627,17 @@ def run_mode_b_inference(args: argparse.Namespace) -> None:
                             }
                         )
 
-                    f_out.write(
-                        json.dumps(
-                            {
-                                "episode_index": ep_id,
-                                "task_index": int(ep_rec["task_index"]),
-                                "length": int(ep_rec["length"]),
-                                "fallbacks": ep_fallbacks,
-                                "frames": frames_out,
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
+                    out_rec: dict[str, Any] = {
+                        "episode_index": ep.episode_index,
+                        "task_index": int(ep_rec["task_index"]),
+                        "length": int(ep_rec["length"]),
+                        "embodiment": ep.embodiment,
+                        "fallbacks": ep_fallbacks,
+                        "frames": frames_out,
+                    }
+                    if ep.split:
+                        out_rec["split"] = ep.split
+                    f_out.write(json.dumps(out_rec, ensure_ascii=False) + "\n")
                     f_out.flush()
                     fps_rate = total_inferred / max(time.time() - t0, 1e-3)
                     pbar.set_postfix(frames=total_inferred, fb=total_fallbacks, f_s=f"{fps_rate:.1f}")
@@ -498,7 +645,8 @@ def run_mode_b_inference(args: argparse.Namespace) -> None:
     if ep_jsonl.is_file() and ep_jsonl.stat().st_size > 0:
         summary = export_mode_b_parquet(
             ep_jsonl,
-            out_dir / "libero_reasoning_mode_b.parquet",
+            out_dir,
             out_dir / "mode_b_audit_report.json",
+            embodiment=reader.embodiment,
         )
         logger.info("Mode B export complete: %s", json.dumps(summary, ensure_ascii=False))

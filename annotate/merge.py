@@ -1,4 +1,4 @@
-"""Merge per-frame reasoning annotations into a LeRobot v3 dataset (safe copy or atomic in-place)."""
+"""Merge per-frame reasoning annotations into a LeRobot v3 dataset (single-root or multi-split, safe copy or in-place)."""
 
 from __future__ import annotations
 
@@ -94,7 +94,22 @@ def _validate_alignment(
     key_to_row: dict[tuple[int, int], int],
     reasoning_task_arr: np.ndarray | None,
 ) -> int:
-    """Validate 1-to-1 alignment between dataset parquets and reasoning annotations."""
+    """Validate 1-to-1 alignment between dataset parquets and reasoning annotations.
+
+    Note: RoboTwin 2.0 assigns random paraphrase `task_index` per frame within an episode, whereas LIBERO
+    uses a single constant `task_index` per episode. We enforce strict `task_index` equality only when the
+    dataset's `task_index` is constant within episodes, while always enforcing exact 1-to-1 `(episode_index,
+    frame_index)` coverage across 100% of frames.
+    """
+    # Detect whether task_index varies per frame within the first episode of file 0.
+    first_tbl = pq.read_table(data_files[0], columns=["episode_index", "task_index"])
+    f_eps = first_tbl["episode_index"].to_numpy(zero_copy_only=False)
+    f_tasks = first_tbl["task_index"].to_numpy(zero_copy_only=False)
+    ep0_tasks = f_tasks[f_eps == f_eps[0]] if len(f_eps) else f_tasks
+    per_frame_paraphrased = len(np.unique(ep0_tasks)) > 1
+    if per_frame_paraphrased:
+        print("      Detected per-frame paraphrased task_index (e.g. RoboTwin 2.0); aligning strictly by (episode_index, frame_index).")
+
     total_rows = 0
     seen_keys: set[tuple[int, int]] = set()
     for pq_file in data_files:
@@ -107,7 +122,11 @@ def _validate_alignment(
             r_idx = key_to_row.get(key)
             if r_idx is None:
                 raise ValueError(f"Missing reasoning annotation for {key} found in {pq_file}")
-            if reasoning_task_arr is not None and int(reasoning_task_arr[r_idx]) != int(tasks[i]):
+            if (
+                not per_frame_paraphrased
+                and reasoning_task_arr is not None
+                and int(reasoning_task_arr[r_idx]) != int(tasks[i])
+            ):
                 raise ValueError(
                     f"task_index mismatch at {key}: dataset={int(tasks[i])} vs reasoning={int(reasoning_task_arr[r_idx])}"
                 )
@@ -226,21 +245,27 @@ def _verify_with_lerobot(
     )
 
 
-def run_merge(args: argparse.Namespace) -> None:
-    """Entry point for `scripts/annotate.py merge`."""
-    src_dir = Path(args.dataset_dir).resolve()
-    reasoning_pq = Path(args.reasoning_parquet).resolve()
-
+def _merge_single_dataset(
+    src_dir: Path,
+    reasoning_pq: Path,
+    *,
+    columns: list[str],
+    in_place: bool,
+    out_dir: Path | None,
+    strip_think_tags: bool,
+    copy_videos: bool,
+    no_verify: bool,
+) -> None:
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Dataset directory not found: {src_dir}")
     if not reasoning_pq.is_file():
         raise FileNotFoundError(f"Reasoning parquet not found: {reasoning_pq}")
-    for bad in set(args.columns) & set(KEY_COLS):
+    for bad in set(columns) & set(KEY_COLS):
         raise ValueError(f"Cannot overwrite key column '{bad}' via --columns")
 
-    print(f"[1/4] Loading reasoning annotations from {reasoning_pq} (columns={args.columns}) ...")
+    print(f"[1/4] Loading reasoning annotations from {reasoning_pq} (columns={columns}) ...")
     key_to_row, col_values, col_types, reasoning_task_arr = _load_reasoning_index(
-        reasoning_pq, args.columns, strip_think_tags=args.strip_think_tags
+        reasoning_pq, columns, strip_think_tags=strip_think_tags
     )
     print(f"      Loaded {len(key_to_row):,} frames.")
 
@@ -249,12 +274,13 @@ def run_merge(args: argparse.Namespace) -> None:
     total_rows = _validate_alignment(data_files, key_to_row, reasoning_task_arr)
     print(f"      Alignment verified: {total_rows:,} frames matched with 0 errors.")
 
-    if args.in_place:
+    if in_place:
         target_dir = src_dir
     else:
-        target_dir = Path(args.out_dir).resolve()
-        print(f"[3/4] Preparing output directory {target_dir} (videos={'copy' if args.copy_videos else 'symlink'}) ...")
-        _prepare_output_dir(src_dir, target_dir, copy_videos=args.copy_videos)
+        assert out_dir is not None
+        target_dir = out_dir.resolve()
+        print(f"[3/4] Preparing output directory {target_dir} (videos={'copy' if copy_videos else 'symlink'}) ...")
+        _prepare_output_dir(src_dir, target_dir, copy_videos=copy_videos)
 
     print(f"[3/4] Writing updated parquet files into {target_dir / 'data'} ...")
     for idx, src_pq in enumerate(data_files, 1):
@@ -265,7 +291,7 @@ def run_merge(args: argparse.Namespace) -> None:
         row_indices = [key_to_row[(int(eps[i]), int(frs[i]))] for i in range(len(eps))]
 
         new_tbl = tbl
-        for col in args.columns:
+        for col in columns:
             pa_arr = pa.array([col_values[col][r] for r in row_indices], type=col_types[col])
             if col in new_tbl.column_names:
                 new_tbl = new_tbl.set_column(new_tbl.column_names.index(col), col, pa_arr)
@@ -277,8 +303,72 @@ def run_merge(args: argparse.Namespace) -> None:
             print(f"      Written {idx}/{len(data_files)} parquet files...")
 
     print(f"[4/4] Updating metadata in {target_dir / 'meta' / 'info.json'} ...")
-    _update_metadata(target_dir, col_types, in_place=args.in_place)
+    _update_metadata(target_dir, col_types, in_place=in_place)
 
-    if not args.no_verify:
-        _verify_with_lerobot(target_dir, args.columns, key_to_row, col_values, total_rows)
+    if not no_verify:
+        _verify_with_lerobot(target_dir, columns, key_to_row, col_values, total_rows)
     print(f"Done! Merged dataset ready at: {target_dir}")
+
+
+def run_merge(args: argparse.Namespace) -> None:
+    """Entry point for `scripts/annotate.py merge`."""
+    src_dir = Path(args.dataset_dir).resolve()
+    reasoning_path = Path(args.reasoning_parquet).resolve()
+
+    if (src_dir / "meta" / "info.json").is_file():
+        _merge_single_dataset(
+            src_dir,
+            reasoning_path,
+            columns=args.columns,
+            in_place=args.in_place,
+            out_dir=Path(args.out_dir) if args.out_dir else None,
+            strip_think_tags=args.strip_think_tags,
+            copy_videos=args.copy_videos,
+            no_verify=args.no_verify,
+        )
+        return
+
+    # Multi-split root (e.g. /home/gaowenbin/workspace/datasets/robotwin2.0)
+    discovered = sorted(d.name for d in src_dir.iterdir() if d.is_dir() and (d / "meta" / "info.json").is_file())
+    if not discovered:
+        raise FileNotFoundError(f"No meta/info.json found under {src_dir} or its immediate subdirectories.")
+    splits_arg = getattr(args, "splits", "") or ""
+    if splits_arg:
+        splits = [s.strip() for s in splits_arg.split(",") if s.strip()]
+        missing = [s for s in splits if s not in discovered]
+        if missing:
+            raise ValueError(f"Requested splits {missing} not found under {src_dir} (available: {discovered})")
+    elif "clean" in discovered:
+        # Default strictly to `clean` so held-out `random` is never touched unless explicitly requested.
+        splits = ["clean"]
+    else:
+        splits = discovered
+    if not reasoning_path.is_dir():
+        raise ValueError(
+            f"Multi-split dataset {src_dir} requires --reasoning-parquet to be the output directory "
+            f"containing <split>/*.parquet (got {reasoning_path})."
+        )
+
+    out_root = Path(args.out_dir).resolve() if args.out_dir else None
+    if out_root is not None:
+        out_root.mkdir(parents=True, exist_ok=True)
+        for entry in src_dir.iterdir():
+            if entry.is_file():
+                shutil.copy2(entry, out_root / entry.name)
+
+    for sp in splits:
+        sp_candidates = sorted((reasoning_path / sp).glob("*.parquet"))
+        if not sp_candidates:
+            print(f"[Skip] No reasoning parquet found for split '{sp}' under {reasoning_path / sp}")
+            continue
+        print(f"\n========== Merging split: {sp} ==========")
+        _merge_single_dataset(
+            src_dir / sp,
+            sp_candidates[0],
+            columns=args.columns,
+            in_place=args.in_place,
+            out_dir=(out_root / sp) if out_root is not None else None,
+            strip_think_tags=args.strip_think_tags,
+            copy_videos=args.copy_videos,
+            no_verify=args.no_verify,
+        )

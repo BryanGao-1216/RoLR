@@ -22,15 +22,18 @@ from tqdm import tqdm
 
 from .common import (
     FRAME_NUM_RE,
-    HOLDING_RE,
     NUMERIC_RE,
+    EpisodeKey,
     EpisodeMeta,
     Keyframe,
-    LiberoV3Reader,
+    MultiSplitV3Reader,
+    claims_holding,
     clean_think_text,
     extract_episode_bundle,
-    load_jsonl_by_episode,
-    parse_episode_ids,
+    format_episode_key,
+    is_all_open_gripper,
+    load_jsonl_by_key,
+    parse_episode_keys,
     word_len_summary,
 )
 
@@ -64,6 +67,38 @@ Strict rules:
 - Do NOT include raw numbers, coordinates, distances, or low-level motor directions (e.g. mm, degrees, frame numbers) in "think" or "subgoal".
 """
 
+ROBOTWIN_SYSTEM_PROMPT = """\
+You are an expert dual-arm robotics vision-language annotator producing concise, physically grounded Chain-of-Thought (CoT) reasoning for bimanual ALOHA manipulation demonstrations (RoboTwin 2.0).
+
+You will receive:
+1. A Global Task Instruction.
+2. An ordered sequence of N keyframe images from ONE successful bimanual demonstration. Each stitched image shows three synchronized views side-by-side: Head camera (left, looking down at the table from behind the arms), Left Wrist camera (middle), and Right Wrist camera (right), together with ground-truth physical hints (event and independent Left/Right gripper status: L:OPEN/CLOSED, R:OPEN/CLOSED).
+
+Output ONLY a valid JSON array of length N (no markdown fences, no commentary) where element j describes Keyframe j:
+[
+  {
+    "keyframe_index": 0,
+    "scene": "One concise sentence tagging task-relevant objects and their table positions from the head view.",
+    "state": "One concise sentence describing both the left and right arms and grippers, strictly matching the ground-truth L/R gripper status and wrist views.",
+    "subgoal": "Short imperative English subgoal specifying which arm(s) advance the global task during the stage starting at this keyframe (or exactly 'finish' ONLY on the final keyframe).",
+    "think": "One coherent plain-text English paragraph (25-65 words, no line breaks, no tags) combining scene, left/right arm state, brief spatial reasoning, and ending with the immediate subgoal."
+  }
+]
+
+Strict rules:
+- Produce EXACTLY N JSON objects in order (keyframe_index 0 .. N-1).
+- Keyframe 0 ONLY: begin "think" with "This is the initial frame."
+- Keyframe j > 0: NEVER write "initial frame". Internally compare against earlier keyframes to describe what changed, but NEVER mention frame numbers, step indices, "Success", or "Failure".
+- Physical truth for dual arms:
+  * Strictly obey L:OPEN/CLOSED and R:OPEN/CLOSED. When BOTH grippers are OPEN (L:OPEN, R:OPEN and event has no grasp), NEVER claim either arm is holding, gripping, or has grasped an object.
+  * When an arm is OPEN while the other is CLOSED, describe clearly which arm is holding an object and which arm is free/approaching/preparing to receive.
+  * On grasp events (left_grasp / right_grasp / dual_grasp), describe that the corresponding gripper(s) closed on the target object and state the next lift/move/place/handover subgoal.
+  * On release events (left_release / right_release / dual_release), describe that the object has been released/placed and state the next subgoal (or finish if final).
+- Only the final keyframe (keyframe_index N-1) may have subgoal == "finish". All earlier keyframes must state a concrete manipulation subgoal matching the Global Task Instruction—never hallucinate unrelated objects.
+- Always preserve the object and destination names from the Global Task Instruction; note that the head camera looks from behind the robot, so robot left/right aligns with image left/right.
+- Do NOT include raw numbers, coordinates, distances, joint angles, or low-level motor units (e.g. mm, degrees, frame numbers) in "think" or "subgoal".
+"""
+
 
 @dataclass
 class UsageStats:
@@ -94,7 +129,7 @@ class CloudVLMClient:
         model: str,
         concurrency: int = 8,
         timeout: float = 120.0,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         temperature: float = 0.0,
         thinking: str = "disabled",
         max_http_retries: int = 5,
@@ -182,6 +217,7 @@ def build_keyframe_messages(
     image_data_urls: list[str],
     feedback: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    sys_prompt = ROBOTWIN_SYSTEM_PROMPT if ep.embodiment == "robotwin" else SYSTEM_PROMPT
     content: list[dict[str, Any]] = [
         {
             "type": "text",
@@ -210,7 +246,7 @@ def build_keyframe_messages(
     content.append({"type": "text", "text": tail})
 
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": content},
     ]
 
@@ -232,7 +268,9 @@ def parse_json_array(raw_text: str) -> list[dict[str, Any]]:
 
 
 def audit_keyframe_annotations(
-    items: list[dict[str, Any]], keyframes: list[Keyframe]
+    items: list[dict[str, Any]],
+    keyframes: list[Keyframe],
+    embodiment: str = "libero",
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Validate structure and physical consistency for one episode's keyframes."""
     errors: list[str] = []
@@ -240,6 +278,7 @@ def audit_keyframe_annotations(
     if len(items) != n:
         return [], [f"Expected {n} items, got {len(items)}"]
 
+    max_words = 100 if embodiment == "robotwin" else 90
     cleaned: list[dict[str, Any]] = []
     for j, (raw, kf) in enumerate(zip(items, keyframes)):
         if not isinstance(raw, dict):
@@ -255,12 +294,14 @@ def audit_keyframe_annotations(
             continue
 
         words = think.split()
-        if len(words) < 12 or len(words) > 90:
-            errors.append(f"Keyframe {j}: think word count {len(words)} outside [12, 90]")
+        if len(words) < 12 or len(words) > max_words:
+            errors.append(f"Keyframe {j}: think word count {len(words)} outside [12, {max_words}]")
 
         if FRAME_NUM_RE.search(think):
             errors.append(f"Keyframe {j}: think mentions explicit frame/step index")
-        if NUMERIC_RE.search(think) or re.search(r"\d", subgoal):
+        if NUMERIC_RE.search(think) or NUMERIC_RE.search(subgoal) or (
+            embodiment == "libero" and re.search(r"\d", subgoal)
+        ):
             errors.append(f"Keyframe {j}: contains disallowed numeric measurements")
 
         if j == 0 and "initial frame" not in think.lower():
@@ -275,10 +316,10 @@ def audit_keyframe_annotations(
         if not is_final and sub_is_finish:
             errors.append(f"Keyframe {j} (non-final): subgoal must not be 'finish'")
 
-        if kf.gripper == "OPEN" and kf.event != "grasp":
-            if HOLDING_RE.search(state) or HOLDING_RE.search(think):
+        if is_all_open_gripper(kf.gripper) and "grasp" not in kf.event:
+            if claims_holding(state) or claims_holding(think):
                 errors.append(
-                    f"Keyframe {j}: ground_truth_gripper is OPEN (event={kf.event}) "
+                    f"Keyframe {j}: ground_truth_gripper is {kf.gripper} (event={kf.event}) "
                     "but text claims robot is holding/gripping an object"
                 )
 
@@ -298,15 +339,16 @@ def audit_keyframe_annotations(
     return cleaned, errors
 
 
-def expand_mode_a(keyframes_jsonl: Path, output_parquet: Path, report_json: Path | None = None) -> dict[str, Any]:
-    """Propagate audited episode keyframes across [k_j, k_{j+1}) into per-frame Mode A parquet."""
-    records_by_ep = load_jsonl_by_episode(keyframes_jsonl)
+def _expand_split_mode_a(
+    split_records: dict[int, dict[str, Any]],
+    output_parquet: Path,
+) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     event_counts: Counter[str] = Counter()
     word_lens: list[int] = []
 
-    for ep_id in sorted(records_by_ep):
-        rec = records_by_ep[ep_id]
+    for ep_id in sorted(split_records):
+        rec = split_records[ep_id]
         length = int(rec["length"])
         task_index = int(rec["task_index"])
         kfs = sorted(rec["keyframes"], key=lambda x: int(x["frame_index"]))
@@ -338,15 +380,53 @@ def expand_mode_a(keyframes_jsonl: Path, output_parquet: Path, report_json: Path
     output_parquet.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(output_parquet, index=False)
 
-    summary = {
-        "episodes": len(records_by_ep),
+    return {
+        "episodes": len(split_records),
         "total_frames": len(df),
         "total_keyframes": len(word_lens),
-        "avg_keyframes_per_episode": round(len(word_lens) / max(len(records_by_ep), 1), 2),
+        "avg_keyframes_per_episode": round(len(word_lens) / max(len(split_records), 1), 2),
         "keyframe_events": dict(event_counts),
         "think_word_len": word_len_summary(word_lens),
         "output_parquet": str(output_parquet),
     }
+
+
+def expand_mode_a(
+    keyframes_jsonl: Path,
+    out_dir: Path,
+    report_json: Path | None = None,
+    *,
+    embodiment: str = "libero",
+) -> dict[str, Any]:
+    """Propagate audited episode keyframes across [k_j, k_{j+1}) into per-frame Mode A parquet(s)."""
+    records_by_key = load_jsonl_by_key(keyframes_jsonl)
+    by_split: dict[str, dict[int, dict[str, Any]]] = {}
+    for (split, ep_id), rec in records_by_key.items():
+        by_split.setdefault(split, {})[ep_id] = rec
+
+    prefix = "robotwin" if embodiment == "robotwin" else "libero"
+    if list(by_split.keys()) == [""]:
+        summary = _expand_split_mode_a(by_split[""], out_dir / f"{prefix}_reasoning_mode_a.parquet")
+    else:
+        split_summaries: dict[str, Any] = {}
+        total_eps = total_frames = total_kfs = 0
+        for sp in sorted(by_split):
+            sp_name = sp or "default"
+            pq_path = out_dir / sp_name / f"{prefix}_reasoning_mode_a.parquet"
+            s = _expand_split_mode_a(by_split[sp], pq_path)
+            split_summaries[sp_name] = s
+            total_eps += s["episodes"]
+            total_frames += s["total_frames"]
+            total_kfs += s["total_keyframes"]
+        summary = {
+            "embodiment": embodiment,
+            "episodes": total_eps,
+            "total_frames": total_frames,
+            "total_keyframes": total_kfs,
+            "avg_keyframes_per_episode": round(total_kfs / max(total_eps, 1), 2),
+            "splits": split_summaries,
+        }
+
     if report_json is not None:
         report_json.parent.mkdir(parents=True, exist_ok=True)
         report_json.write_text(json.dumps(summary, indent=2))
@@ -354,53 +434,64 @@ def expand_mode_a(keyframes_jsonl: Path, output_parquet: Path, report_json: Path
 
 
 async def _annotate_one(
-    reader: LiberoV3Reader,
+    reader: MultiSplitV3Reader,
     client: CloudVLMClient,
     decode_sem: asyncio.Semaphore,
-    ep_id: int,
+    ep_key: EpisodeKey,
     *,
     jpeg_quality: int,
     max_audit_retries: int,
 ) -> tuple[bool, dict[str, Any]]:
     async with decode_sem:
         ep, keyframes, data_urls = await asyncio.to_thread(
-            extract_episode_bundle, reader, ep_id, jpeg_quality=jpeg_quality
+            extract_episode_bundle, reader, ep_key, jpeg_quality=jpeg_quality
         )
 
     feedback: list[str] | None = None
     last_raw = ""
+    key_str = format_episode_key(ep_key)
     for attempt in range(1, max_audit_retries + 1):
         messages = build_keyframe_messages(ep, keyframes, data_urls, feedback=feedback)
         try:
             raw = await client.chat(messages)
             last_raw = raw
-            cleaned, errors = audit_keyframe_annotations(parse_json_array(raw), keyframes)
+            cleaned, errors = audit_keyframe_annotations(
+                parse_json_array(raw), keyframes, embodiment=ep.embodiment
+            )
             if not errors:
-                return True, {
+                rec: dict[str, Any] = {
                     "episode_index": ep.episode_index,
                     "task_index": ep.task_index,
                     "task": ep.task,
                     "length": ep.length,
+                    "embodiment": ep.embodiment,
                     "attempts": attempt,
                     "keyframes": cleaned,
                 }
+                if ep.split:
+                    rec["split"] = ep.split
+                return True, rec
             feedback = errors
-            logger.debug("ep %d attempt %d audit errors: %s", ep_id, attempt, errors)
+            logger.debug("ep %s attempt %d audit errors: %s", key_str, attempt, errors)
         except Exception as exc:
             feedback = [f"Output parsing/API error: {exc}"]
-            logger.debug("ep %d attempt %d exception: %s", ep_id, attempt, exc)
+            logger.debug("ep %s attempt %d exception: %s", key_str, attempt, exc)
 
-    return False, {
+    fail_rec: dict[str, Any] = {
         "episode_index": ep.episode_index,
         "task_index": ep.task_index,
         "task": ep.task,
         "length": ep.length,
+        "embodiment": ep.embodiment,
         "errors": feedback or ["unknown error"],
         "last_raw": last_raw[:1500],
     }
+    if ep.split:
+        fail_rec["split"] = ep.split
+    return False, fail_rec
 
 
-async def _run_stage1(args: argparse.Namespace, out_dir: Path) -> None:
+async def _run_stage1(args: argparse.Namespace, out_dir: Path) -> str:
     load_dotenv(args.env_file)
     api_key = os.environ.get("LLM_API_KEY", "").strip()
     base_url = os.environ.get("LLM_URL", "").strip()
@@ -408,24 +499,35 @@ async def _run_stage1(args: argparse.Namespace, out_dir: Path) -> None:
     if not (api_key and base_url and model):
         raise RuntimeError(f"Missing LLM_API_KEY / LLM_URL / LLM_MODEL in {args.env_file} or environment")
 
-    reader = LiberoV3Reader(args.dataset)
-    target_ids = parse_episode_ids(args.episodes, reader.episode_ids, args.limit)
+    splits_arg = getattr(args, "splits", "") or ""
+    splits_list = [s.strip() for s in splits_arg.split(",") if s.strip()] or None
+    reader = MultiSplitV3Reader(args.dataset, splits=splits_list)
+
+    target_keys = parse_episode_keys(
+        args.episodes,
+        reader.episode_keys,
+        splits_arg=splits_arg,
+        limit=args.limit,
+        limit_per_split=getattr(args, "limit_per_split", 0),
+    )
     kf_path = out_dir / "keyframes.jsonl"
     fail_path = out_dir / "failed.jsonl"
-    done_ids = set(load_jsonl_by_episode(kf_path).keys())
-    pending = [i for i in target_ids if i not in done_ids]
+    done_keys = set(load_jsonl_by_key(kf_path).keys())
+    pending = [k for k in target_keys if k not in done_keys]
 
     logger.info(
-        "Stage 1: model=%s total=%d already_done=%d pending=%d concurrency=%d thinking=%s",
+        "Stage 1: embodiment=%s splits=%s model=%s total=%d already_done=%d pending=%d concurrency=%d thinking=%s",
+        reader.embodiment,
+        reader.split_names,
         model,
-        len(target_ids),
-        len(target_ids) - len(pending),
+        len(target_keys),
+        len(target_keys) - len(pending),
         len(pending),
         args.concurrency,
         args.thinking,
     )
     if not pending:
-        return
+        return reader.embodiment
 
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -443,18 +545,18 @@ async def _run_stage1(args: argparse.Namespace, out_dir: Path) -> None:
         trust_env=True if args.use_proxy else None,
     ) as client:
         decode_sem = asyncio.Semaphore(max(1, args.decode_concurrency))
-        queue: asyncio.Queue[int] = asyncio.Queue()
-        for ep_id in pending:
-            queue.put_nowait(ep_id)
+        queue: asyncio.Queue[EpisodeKey] = asyncio.Queue()
+        for ep_key in pending:
+            queue.put_nowait(ep_key)
 
         with open(kf_path, "a", encoding="utf-8") as f_ok, open(fail_path, "a", encoding="utf-8") as f_fail:
-            pbar = tqdm(total=len(pending), desc="Annotating episodes")
+            pbar = tqdm(total=len(pending), desc=f"Annotating ({reader.embodiment})")
 
             async def _worker() -> None:
                 nonlocal n_ok, n_fail
                 while True:
                     try:
-                        ep_id = queue.get_nowait()
+                        ep_key = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         return
                     try:
@@ -462,7 +564,7 @@ async def _run_stage1(args: argparse.Namespace, out_dir: Path) -> None:
                             reader,
                             client,
                             decode_sem,
-                            ep_id,
+                            ep_key,
                             jpeg_quality=args.jpeg_quality,
                             max_audit_retries=args.max_audit_retries,
                         )
@@ -494,13 +596,19 @@ async def _run_stage1(args: argparse.Namespace, out_dir: Path) -> None:
             client.usage.prompt_tokens,
             client.usage.completion_tokens,
         )
+    return reader.embodiment
 
 
 def run_cloud_annotation(args: argparse.Namespace) -> None:
     """Entry point for `scripts/annotate.py cloud`."""
     out_dir = Path(args.out)
+    embodiment = "libero"
     if not args.expand_only:
-        asyncio.run(_run_stage1(args, out_dir))
+        embodiment = asyncio.run(_run_stage1(args, out_dir))
+    else:
+        splits_arg = getattr(args, "splits", "") or ""
+        splits_list = [s.strip() for s in splits_arg.split(",") if s.strip()] or None
+        embodiment = MultiSplitV3Reader(args.dataset, splits=splits_list).embodiment
 
     kf_path = out_dir / "keyframes.jsonl"
     if not kf_path.is_file() or kf_path.stat().st_size == 0:
@@ -509,7 +617,8 @@ def run_cloud_annotation(args: argparse.Namespace) -> None:
 
     summary = expand_mode_a(
         kf_path,
-        out_dir / "libero_reasoning_mode_a.parquet",
+        out_dir,
         out_dir / "audit_report.json",
+        embodiment=embodiment,
     )
     logger.info("Mode A expansion complete: %s", json.dumps(summary, ensure_ascii=False))
