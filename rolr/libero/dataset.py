@@ -83,7 +83,12 @@ class LiberoDataset(Dataset):
         repo_id: str | None = None,
         use_reasoning: bool = True,
         reasoning_column: str = "reasoning",
+        reasoning_order: str = "action_first",
     ) -> None:
+        if reasoning_order not in plan_codec.REASONING_ORDERS:
+            raise ValueError(
+                f"Unsupported reasoning_order {reasoning_order!r}; expected one of {plan_codec.REASONING_ORDERS}"
+            )
         self.history = history
         self.jitter = (brightness, contrast, saturation, hue)
         self.tau = tau
@@ -93,6 +98,7 @@ class LiberoDataset(Dataset):
         self.forced_start_prob = float(forced_start_prob)
         self.use_reasoning = bool(use_reasoning)
         self.reasoning_column = str(reasoning_column)
+        self.reasoning_order = str(reasoning_order)
         self.system_prompt = plan_codec.system_prompt(control_hz, plan_horizon)
 
         if repo_id is None:
@@ -197,9 +203,14 @@ class LiberoDataset(Dataset):
         prefix, target = self._plan_text(sample, k)
 
         if self.use_reasoning:
-            action_text = plan_codec.format_action_block(target)
-            think_text = plan_codec.format_think_block(sample[self.reasoning_column])
-            assistant_text = action_text + think_text
+            if self.reasoning_order == "think_first":
+                think_text = plan_codec.format_think_block(sample[self.reasoning_column], trailing_newline=True)
+                action_text = plan_codec.format_action_block(target, trailing_newline=False)
+                assistant_text = think_text + action_text
+            else:
+                action_text = plan_codec.format_action_block(target, trailing_newline=True)
+                think_text = plan_codec.format_think_block(sample[self.reasoning_column], trailing_newline=False)
+                assistant_text = action_text + think_text
             messages = [
                 {"role": "system", "content": [{"type": "text", "text": self.system_prompt}]},
                 {"role": "user", "content": [{"type": "image"} for _ in images] + [{"type": "text", "text": sample["task"]}]},
@@ -211,6 +222,7 @@ class LiberoDataset(Dataset):
                 "target": target,
                 "action_text": action_text,
                 "think_text": think_text,
+                "reasoning_order": self.reasoning_order,
             }
         else:
             messages = [

@@ -82,27 +82,42 @@ class Collator:
         return batch
 
     def _collate_with_reasoning(self, examples: list[dict]) -> dict[str, torch.Tensor]:
-        """Build ``<|im_start|>assistant\\n<action>\\n...\\n</action>\\n<think>\\n...\\n</think><|im_end|>\\n`` directly.
+        """Build the assistant turn directly for either ``action_first`` or ``think_first`` order:
+
+        - ``action_first``: ``<|im_start|>assistant\\n<action>\\n...\\n</action>\\n<think>\\n...\\n</think><|im_end|>\\n``
+        - ``think_first``:  ``<|im_start|>assistant\\n<think>\\n...\\n</think>\\n<action>\\n...\\n</action><|im_end|>\\n``
 
         We format the assistant turn explicitly rather than through Qwen3.5's Jinja template because Qwen3.5's
         template parses ``</think>`` inside assistant text and strips everything preceding ``<think>``.
         """
         eos_suffix = "<|im_end|>\n"
         texts: list[str] = []
+        orders: list[str] = []
         act_ids_list: list[list[int]] = []
         thk_ids_list: list[list[int]] = []
         for ex in examples:
+            order = ex.get("reasoning_order", "action_first")
+            if order not in ("action_first", "think_first"):
+                raise ValueError(f"Unsupported reasoning_order: {order!r}")
             prompt = (
                 self.processor.apply_chat_template(
                     ex["messages"][:2], tokenize=False, add_generation_prompt=False, add_vision_id=True
                 )
                 + "<|im_start|>assistant\n"
             )
-            action_text = ex["action_text"]
-            think_tail = ex["think_text"] + eos_suffix
-            texts.append(prompt + action_text + think_tail)
-            act_ids_list.append(self._encode_ids(action_text))
-            thk_ids_list.append(self._encode_ids(think_tail))
+            if order == "think_first":
+                think_seg = ex["think_text"]
+                action_seg = ex["action_text"] + eos_suffix
+                texts.append(prompt + think_seg + action_seg)
+                thk_ids_list.append(self._encode_ids(think_seg))
+                act_ids_list.append(self._encode_ids(action_seg))
+            else:
+                action_seg = ex["action_text"]
+                think_seg = ex["think_text"] + eos_suffix
+                texts.append(prompt + action_seg + think_seg)
+                act_ids_list.append(self._encode_ids(action_seg))
+                thk_ids_list.append(self._encode_ids(think_seg))
+            orders.append(order)
 
         batch = self.processor(
             text=texts, images=[list(ex["images"]) for ex in examples], return_tensors="pt", padding=True
@@ -110,30 +125,51 @@ class Collator:
         labels = batch["input_ids"].clone()
         think_mask = torch.zeros_like(labels, dtype=torch.bool)
         for i, ex in enumerate(examples):
+            order = orders[i]
             ids_act = act_ids_list[i]
             ids_thk = thk_ids_list[i]
             n_act = len(ids_act)
             n_thk = len(ids_thk)
             seq_len = int(batch["attention_mask"][i].sum().item())
             prompt_len = seq_len - n_act - n_thk
-            think_start = prompt_len + n_act
             if prompt_len <= 0:
                 raise RuntimeError(f"prompt length {prompt_len} for sample {i}")
-            # Guard against unexpected BPE merges across segment boundaries.
-            if (
-                batch["input_ids"][i, prompt_len:think_start].tolist() != ids_act
-                or batch["input_ids"][i, think_start:seq_len].tolist() != ids_thk
-            ):
-                raise RuntimeError(
-                    f"Token boundary mismatch for sample {i}: "
-                    f"action/think segments merged across boundaries."
-                )
-            labels[i, :prompt_len] = -100
-            if ex.get("prefix"):
-                # With forced start at inference, `<action>\n{prefix}` is prefilled and not supervised.
-                n_pref = self._n_tokens(f"<action>\n{ex['prefix']}")
-                labels[i, prompt_len : prompt_len + min(n_pref, n_act)] = -100
-            think_mask[i, think_start:seq_len] = True
+            if order == "think_first":
+                think_start = prompt_len
+                action_start = prompt_len + n_thk
+                # Guard against unexpected BPE merges across segment boundaries.
+                if (
+                    batch["input_ids"][i, think_start:action_start].tolist() != ids_thk
+                    or batch["input_ids"][i, action_start:seq_len].tolist() != ids_act
+                ):
+                    raise RuntimeError(
+                        f"Token boundary mismatch for sample {i}: "
+                        f"think/action segments merged across boundaries."
+                    )
+                labels[i, :prompt_len] = -100
+                if ex.get("prefix"):
+                    # In two-stage forced-start inference, `<action>\n{prefix}` is prefilled after `</think>\n`.
+                    n_pref = self._n_tokens(f"<action>\n{ex['prefix']}")
+                    labels[i, action_start : action_start + min(n_pref, n_act)] = -100
+                think_mask[i, think_start:action_start] = True
+            else:
+                action_start = prompt_len
+                think_start = prompt_len + n_act
+                # Guard against unexpected BPE merges across segment boundaries.
+                if (
+                    batch["input_ids"][i, action_start:think_start].tolist() != ids_act
+                    or batch["input_ids"][i, think_start:seq_len].tolist() != ids_thk
+                ):
+                    raise RuntimeError(
+                        f"Token boundary mismatch for sample {i}: "
+                        f"action/think segments merged across boundaries."
+                    )
+                labels[i, :prompt_len] = -100
+                if ex.get("prefix"):
+                    # With forced start at inference, `<action>\n{prefix}` is prefilled and not supervised.
+                    n_pref = self._n_tokens(f"<action>\n{ex['prefix']}")
+                    labels[i, action_start : action_start + min(n_pref, n_act)] = -100
+                think_mask[i, think_start:seq_len] = True
         labels[batch["attention_mask"] == 0] = -100
         batch["labels"] = labels
         batch["think_mask"] = think_mask

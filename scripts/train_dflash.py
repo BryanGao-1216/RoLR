@@ -273,7 +273,8 @@ def build_data(config: str, ckpt: str, overrides: list[str]):
                             tau=args.tau, rot_per_mm=args.rot_per_mm, control_hz=args.control_hz,
                             plan_horizon=args.plan_horizon, forced_start_max=args.forced_start_max,
                             forced_start_prob=args.forced_start_prob, cameras=args.cameras,
-                            video_backend=args.video_backend)  # fmt: skip
+                            video_backend=args.video_backend, use_reasoning=args.use_reasoning,
+                            reasoning_column=args.reasoning_column, reasoning_order=args.reasoning_order)  # fmt: skip
     return processor, dataset, libero_collator.Collator(processor)
 
 

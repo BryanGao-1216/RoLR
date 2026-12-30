@@ -53,11 +53,19 @@ class LiberoArguments:
     max_new_tokens: int = field(default=200, metadata={"help": "generation cap at eval"})
     forced_start_max: int = field(default=0, metadata={"help": "forced start K ~ U[1, max] (0: off)"})
     forced_start_prob: float = field(default=0.5, metadata={"help": "fraction of non-first frames with a forced start"})
-    use_reasoning: bool = field(default=True, metadata={"help": "wrap action in <action>...</action> and append <think>...</think>"})
+    use_reasoning: bool = field(default=True, metadata={"help": "wrap action in <action>...</action> and include <think>...</think>"})
     reasoning_column: str = field(default="reasoning", metadata={"help": "LeRobot dataset column containing reasoning text"})
+    reasoning_order: str = field(default="action_first", metadata={"help": "order of reasoning/action blocks: 'action_first' or 'think_first'"})
     think_loss_weight: float = field(default=1.0, metadata={"help": "independent loss weight for <think>...</think> tokens"})
+    think_max_new_tokens: int = field(default=256, metadata={"help": "max reasoning tokens generated at eval for think_first"})
     swanlab_project: str | None = field(default=None, metadata={"help": "SwanLab project name (sets SWANLAB_PROJECT)"})
     swanlab_mode: str | None = field(default=None, metadata={"help": "SwanLab mode: cloud, local, or disabled"})
+
+    def __post_init__(self) -> None:
+        if self.reasoning_order not in ("action_first", "think_first"):
+            raise ValueError(
+                f"Unsupported reasoning_order {self.reasoning_order!r}; expected 'action_first' or 'think_first'"
+            )
 
     def stats(self) -> dict:
         """Written next to the checkpoint as dataset_stats.json; the evaluator reads it."""
@@ -66,7 +74,9 @@ class LiberoArguments:
             "history_stride": self.history_stride,
             "action_tags": self.use_reasoning,
             "use_reasoning": self.use_reasoning,
+            "reasoning_order": self.reasoning_order,
             "think_loss_weight": self.think_loss_weight,
+            "think_max_new_tokens": self.think_max_new_tokens,
             "plan": {
                 "tau": self.tau,
                 "rot_per_mm": self.rot_per_mm,

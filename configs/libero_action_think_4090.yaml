@@ -4,11 +4,11 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 #
-# RoLR on LIBERO, one stage from Qwen3.5-0.8B with forced start (deployed with plan-ahead K=3).
-# Local LeRobot v3 dataset + 2x RTX 3090 (24 GB): global batch 384 (2 GPUs x 24 x 8 accumulation).
-# 5000 steps ~= 7 epochs (paper Table 1); pass --max_steps 2500 --learning_rate 1.225e-4 for a shorter run.
-model_id: /home/gaowenbin/workspace/base_models/Qwen3.5-0.8B
-root: /home/gaowenbin/workspace/datasets/libero
+# RoLR on LIBERO (action -> think) for 2x RTX 4090 (48 GB).
+# Global batch = 2 GPUs x 16 x 12 = 384; gradient_checkpointing disabled for 48 GB VRAM speedup.
+# Replace <USER> with your username on /data1.
+model_id: /data1/<USER>/base_models/Qwen3.5-0.8B
+root: /data1/<USER>/datasets/libero
 video_backend: pyav
 history: 2
 history_stride: 4
@@ -25,23 +25,24 @@ forced_start_max: 3
 forced_start_prob: 0.5
 use_reasoning: true
 reasoning_column: reasoning
+reasoning_order: action_first
 think_loss_weight: 1.0
 
-output_dir: /home/gaowenbin/workspace/trained_models/rolr_libero_qwen35_0.8b
-run_name: rolr_libero_qwen35_0.8b
+output_dir: /data1/<USER>/trained_models/rolr_libero_qwen35_0.8b_action_think
+run_name: rolr_libero_qwen35_0.8b_action_think
 swanlab_project: RoLR
 max_steps: 5000
-per_device_train_batch_size: 24
-gradient_accumulation_steps: 8
+per_device_train_batch_size: 16
+gradient_accumulation_steps: 12
 learning_rate: 2.5e-4
 lr_scheduler_type: cosine
 warmup_steps: 500
 weight_decay: 1.0e-10
 max_grad_norm: 1.0
 bf16: true
-gradient_checkpointing: true
-gradient_checkpointing_kwargs: {use_reentrant: false}
-dataloader_num_workers: 4
+tf32: true
+gradient_checkpointing: false
+dataloader_num_workers: 6
 logging_steps: 5
 save_only_model: true
 save_steps: 500

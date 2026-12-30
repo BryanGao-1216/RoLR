@@ -62,9 +62,18 @@ class PlanClient:
         """Plan text including ``prefix``; appends the call's timing to ``timings``."""
         t0 = time.perf_counter()
         reply = self._call({"op": "generate", "instruction": instruction, "prefix": prefix}, images)
-        self.timings.append({"round_trip_s": time.perf_counter() - t0, "seconds": reply["seconds"],
-                             "first_keyframe_s": reply["first_keyframe_s"], "tokens": reply["tokens"],
-                             "forced_start": bool(prefix), "runaway": reply.get("finish") == "length"})  # fmt: skip
+        entry = {
+            "round_trip_s": time.perf_counter() - t0,
+            "seconds": reply["seconds"],
+            "first_keyframe_s": reply["first_keyframe_s"],
+            "tokens": reply["tokens"],
+            "forced_start": bool(prefix),
+            "runaway": reply.get("finish") == "length",
+        }
+        if "think_seconds" in reply:
+            entry["think_seconds"] = reply["think_seconds"]
+            entry["think_tokens"] = reply.get("think_tokens", 0)
+        self.timings.append(entry)
         self.last_marks = reply.get("marks", [])
         return prefix + reply["text"]
 

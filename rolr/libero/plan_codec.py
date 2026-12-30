@@ -132,6 +132,9 @@ _THINK_OPEN_RE = re.compile(r"^\s*<think>\s*", re.IGNORECASE)
 _THINK_CLOSE_RE = re.compile(r"\s*</think>\s*$", re.IGNORECASE)
 
 
+REASONING_ORDERS = ("action_first", "think_first")
+
+
 def strip_think_tags(text: str) -> str:
     """Remove optional outer ``<think>`` / ``</think>`` tags and surrounding whitespace."""
     s = _THINK_OPEN_RE.sub("", text.strip())
@@ -139,14 +142,16 @@ def strip_think_tags(text: str) -> str:
     return s.strip()
 
 
-def format_action_block(plan_text: str) -> str:
-    """Wrap plan text in ``<action>\\n...\\n</action>\\n``."""
-    return f"<action>\n{plan_text}\n</action>\n"
+def format_action_block(plan_text: str, trailing_newline: bool = True) -> str:
+    """Wrap plan text in ``<action>\\n...\\n</action>`` (with optional trailing newline)."""
+    suffix = "\n" if trailing_newline else ""
+    return f"<action>\n{plan_text}\n</action>{suffix}"
 
 
-def format_think_block(reasoning_text: str) -> str:
+def format_think_block(reasoning_text: str, trailing_newline: bool = False) -> str:
     """Wrap reasoning text in ``<think>\\n...\\n</think>`` (normalizing any pre-existing tags)."""
-    return f"<think>\n{strip_think_tags(reasoning_text)}\n</think>"
+    suffix = "\n" if trailing_newline else ""
+    return f"<think>\n{strip_think_tags(reasoning_text)}\n</think>{suffix}"
 
 
 def commanded_path(pos0, rotvec0, actions) -> tuple[np.ndarray, np.ndarray]:

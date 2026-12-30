@@ -72,10 +72,17 @@ def latency(timings: list[dict]) -> dict:
 
     if not timings:
         return {}
-    return {"requests": len(timings), "plan": stats([t["seconds"] for t in timings]),
-            "first_keyframe": stats([t["first_keyframe_s"] for t in timings]),
-            "tokens_mean": round(sum(t["tokens"] for t in timings) / len(timings), 1),
-            "runaway_plans": sum(bool(t.get("runaway")) for t in timings)}  # fmt: skip
+    out = {"requests": len(timings), "plan": stats([t["seconds"] for t in timings]),
+           "first_keyframe": stats([t["first_keyframe_s"] for t in timings]),
+           "tokens_mean": round(sum(t["tokens"] for t in timings) / len(timings), 1),
+           "runaway_plans": sum(bool(t.get("runaway")) for t in timings)}  # fmt: skip
+    think_ts = [t["think_seconds"] for t in timings if "think_seconds" in t]
+    if think_ts:
+        out["think"] = stats(think_ts)
+        out["think_tokens_mean"] = round(
+            sum(t.get("think_tokens", 0) for t in timings if "think_seconds" in t) / len(think_ts), 1
+        )
+    return out
 
 
 def _load_task_classification(path: str | None = None) -> dict[tuple[str, str], dict]:

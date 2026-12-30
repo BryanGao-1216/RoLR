@@ -89,6 +89,7 @@ def main() -> None:
         video_backend=args.video_backend,
         use_reasoning=args.use_reasoning,
         reasoning_column=args.reasoning_column,
+        reasoning_order=args.reasoning_order,
     )
     if int(os.environ.get("RANK", "0")) == 0:
         write_stats(training_args.output_dir, args.stats())

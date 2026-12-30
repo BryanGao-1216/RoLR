@@ -45,16 +45,20 @@ class Engine:
         stats = json.loads((Path(model) / "dataset_stats.json").read_text())
         plan = stats["plan"]
         self.action_tags = bool(stats.get("action_tags", False))
+        self.reasoning_order = str(stats.get("reasoning_order", "action_first"))
+        self.think_first = bool(stats.get("use_reasoning", False)) and self.reasoning_order == "think_first"
         self.n_images = 2 * int(stats["history"])
         size = {"shortest_edge": PIXELS, "longest_edge": PIXELS}
         self.processor = AutoProcessor.from_pretrained(model, size=size)
         self.system_prompt = plan_codec.system_prompt(plan["control_hz"], int(plan["horizon"]))
         allowed = allowed_token_ids(self.processor.tokenizer, action_tags=self.action_tags)
-        prune_lm_head(allowed)
+        # In think_first mode, Phase 1 generates free-form <think> text so the LM head cannot be pruned.
+        if not self.think_first:
+            prune_lm_head(allowed)
         self.llm = LLM(
             model=model,
             dtype="bfloat16",
-            max_model_len=1024,
+            max_model_len=1536 if self.think_first else 1024,
             gpu_memory_utilization=gpu_mem,
             enable_prefix_caching=False,
             limit_mm_per_prompt={"image": self.n_images},
@@ -80,20 +84,41 @@ class Engine:
             stop_token_ids=STOP_TOKEN_IDS,
             skip_special_tokens=True,
         )
+        if self.think_first:
+            think_end_ids = self.processor.tokenizer.encode("</think>", add_special_tokens=False)
+            self.think_params = SamplingParams(
+                temperature=0.0,
+                max_tokens=int(stats.get("think_max_new_tokens", 256)),
+                min_tokens=0,
+                stop=["</think>"],
+                stop_token_ids=sorted(set(STOP_TOKEN_IDS + think_end_ids)),
+                skip_special_tokens=True,
+            )
+        else:
+            self.think_params = None
         self.prefetch_params = SamplingParams(temperature=0.0, max_tokens=1)
 
-    def _prompt(self, instruction: str, n_images: int) -> str:
+    def _base_prompt(self, instruction: str, n_images: int) -> str:
         messages = [
             {"role": "system", "content": [{"type": "text", "text": self.system_prompt}]},
             {"role": "user", "content": [{"type": "image"}] * n_images + [{"type": "text", "text": instruction}]},
         ]
-        if self.action_tags:
-            return (
-                self.processor.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=False, add_vision_id=True
-                )
-                + "<|im_start|>assistant\n<action>\n"
+        return (
+            self.processor.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=False, add_vision_id=True
             )
+            + "<|im_start|>assistant\n"
+        )
+
+    def _prompt(self, instruction: str, n_images: int) -> str:
+        if self.think_first:
+            return self._base_prompt(instruction, n_images) + "<think>\n"
+        if self.action_tags:
+            return self._base_prompt(instruction, n_images) + "<action>\n"
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": self.system_prompt}]},
+            {"role": "user", "content": [{"type": "image"}] * n_images + [{"type": "text", "text": instruction}]},
+        ]
         return self.processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False, add_vision_id=True
         )
@@ -102,15 +127,7 @@ class Engine:
     def _images(header: dict, blobs: list[bytes]) -> list[Image.Image]:
         return [Image.frombytes("RGB", (w, h), b) for (h, w), b in zip(header["shapes"], blobs)]
 
-    def generate(self, header: dict, blobs: list[bytes]) -> dict:
-        """The model continues ``prefix`` (forced start). ``marks``: [[seconds, characters so far], ...]."""
-        t0 = time.perf_counter()
-        imgs = self._images(header, blobs)
-        prefix = header.get("prefix") or ""
-        request = {
-            "prompt": self._prompt(header["instruction"], len(imgs)) + prefix,
-            "multi_modal_data": {"image": imgs if len(imgs) > 1 else imgs[0]},
-        }
+    def _stream_action(self, request: dict, prefix: str, t0: float) -> tuple[str, int, float | None, list, str]:
         params = self.params.clone()
         params.structured_outputs = StructuredOutputsParams(regex=self.regex[bool(prefix)])
         params.output_kind = RequestOutputKind.DELTA
@@ -130,6 +147,44 @@ class Engine:
                     finish = out.outputs[0].finish_reason or ""
                 if first_kf is None and (text.count("; ") >= 2 or out.finished):
                     first_kf = time.perf_counter() - t0
+        return text, tokens, first_kf, marks, finish
+
+    def generate(self, header: dict, blobs: list[bytes]) -> dict:
+        """The model continues ``prefix`` (forced start). ``marks``: [[seconds, characters so far], ...]."""
+        t0 = time.perf_counter()
+        imgs = self._images(header, blobs)
+        mm_data = {"image": imgs if len(imgs) > 1 else imgs[0]}
+        prefix = header.get("prefix") or ""
+
+        if self.think_first:
+            base = self._base_prompt(header["instruction"], len(imgs))
+            think_req = {"prompt": base + "<think>\n", "multi_modal_data": mm_data}
+            think_out = self.llm.generate([think_req], self.think_params, use_tqdm=False)[0].outputs[0]
+            think_seconds = time.perf_counter() - t0
+            think_body = plan_codec.strip_think_tags(think_out.text)
+            think_tokens = len(think_out.token_ids)
+
+            action_prompt = f"{base}<think>\n{think_body}\n</think>\n<action>\n{prefix}"
+            action_req = {"prompt": action_prompt, "multi_modal_data": mm_data}
+            text, action_tokens, first_kf, marks, finish = self._stream_action(action_req, prefix, t0)
+            return {
+                "text": text,
+                "think": think_body,
+                "seconds": time.perf_counter() - t0,
+                "think_seconds": think_seconds,
+                "first_keyframe_s": first_kf,
+                "tokens": think_tokens + action_tokens,
+                "think_tokens": think_tokens,
+                "action_tokens": action_tokens,
+                "marks": marks,
+                "finish": finish,
+            }
+
+        request = {
+            "prompt": self._prompt(header["instruction"], len(imgs)) + prefix,
+            "multi_modal_data": mm_data,
+        }
+        text, tokens, first_kf, marks, finish = self._stream_action(request, prefix, t0)
         return {"text": text, "seconds": time.perf_counter() - t0, "first_keyframe_s": first_kf, "tokens": tokens,
                 "marks": marks, "finish": finish}
 
@@ -142,6 +197,14 @@ class Engine:
 
     def warm_up(self) -> None:
         imgs = [Image.new("RGB", (256, 256)) for _ in range(self.n_images)]
+        if self.think_first:
+            base = self._base_prompt("warm up", len(imgs))
+            think_req = {"prompt": base + "<think>\n", "multi_modal_data": {"image": imgs}}
+            action_req = {"prompt": base + "<think>\nwarm up\n</think>\n<action>\n", "multi_modal_data": {"image": imgs}}
+            for _ in range(2):
+                self.llm.generate([think_req], self.think_params, use_tqdm=False)
+                self.llm.generate([action_req], self.params, use_tqdm=False)
+            return
         request = {"prompt": self._prompt("warm up", len(imgs)), "multi_modal_data": {"image": imgs}}
         for _ in range(2):
             self.llm.generate([request], self.params, use_tqdm=False)
