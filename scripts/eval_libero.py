@@ -49,9 +49,44 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def start_server(args: argparse.Namespace, gpu: str, sock: str, log_path: str) -> subprocess.Popen:
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+_CONDA_TOOLCHAIN_VARS = (
+    "CC", "CXX", "CPP", "GCC", "GXX", "LD", "AR", "AS", "NM", "RANLIB",
+    "STRIP", "OBJCOPY", "OBJDUMP", "READELF", "SIZE", "STRINGS",
+    "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
+    "DEBUG_CFLAGS", "DEBUG_CXXFLAGS", "DEBUG_CPPFLAGS",
+    "CMAKE_PREFIX_PATH", "CMAKE_ARGS", "CONDA_BUILD_SYSROOT",
+    "_CONDA_PYTHON_SYSCONFIGDATA_NAME",
+)
+
+
+def _server_env(server_python: str, gpu: str) -> dict[str, str]:
+    """Build a clean subprocess env for the vLLM server without leaked simulator-conda compiler vars."""
+    sim_bin = str(Path(os.path.abspath(sys.executable)).parent)
+    sim_prefix = str(Path(sim_bin).parent)
+    server_bin = str(Path(os.path.abspath(server_python)).parent)
+    server_prefix = str(Path(server_bin).parent)
+
+    env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}}
+    cc = env.get("CC", "")
+    if sim_prefix != server_prefix or "conda" in cc:
+        for k in _CONDA_TOOLCHAIN_VARS:
+            env.pop(k, None)
+    if sim_prefix != server_prefix:
+        drop_bins = {sim_bin}
+        conda_prefix = env.get("CONDA_PREFIX")
+        if conda_prefix and os.path.realpath(conda_prefix) != os.path.realpath(server_prefix):
+            drop_bins.add(os.path.join(conda_prefix, "bin"))
+            env["CONDA_PREFIX"] = server_prefix
+        path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p and p not in drop_bins]
+        if server_bin not in path_parts:
+            path_parts.insert(0, server_bin)
+        env["PATH"] = os.pathsep.join(path_parts)
     env["CUDA_VISIBLE_DEVICES"] = gpu
+    return env
+
+
+def start_server(args: argparse.Namespace, gpu: str, sock: str, log_path: str) -> subprocess.Popen:
+    env = _server_env(args.server_python, gpu)
     cmd = [args.server_python, str(REPO / "scripts" / "serve_libero.py"), "--model", args.model, "--socket", sock,
            "--gpu_mem", str(args.gpu_mem)] + (["--draft", args.draft] if args.draft else [])  # fmt: skip
     cmd += ["--encoder_graphs"] if args.encoder_graphs else []

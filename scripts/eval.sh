@@ -116,7 +116,20 @@ if [ "$B" = libero ] || [ "$B" = libero_plus ]; then
       "${LIBERO_FLAGS[@]}" "${DRAFT[@]}" --log_dir "$OUT" "$@" > "$OUT/eval_rank$i.log" 2>&1 &
     EVALS+=($!)
   done
-  wait "${EVALS[@]}"
+  echo "Spawned ${#EVALS[@]} eval rank(s); logs: $OUT/eval_rank*.log and $OUT/server_rank*.log"
+  FAILED=0
+  for i in "${!EVALS[@]}"; do
+    if ! wait "${EVALS[i]}"; then
+      FAILED=1
+      echo "ERROR: eval rank $i failed (see $OUT/eval_rank$i.log and $OUT/server_rank$i.log)" >&2
+      tail -n 30 "$OUT/eval_rank$i.log" >&2 || true
+      if [ -f "$OUT/server_rank$i.log" ]; then
+        echo "--- tail $OUT/server_rank$i.log ---" >&2
+        tail -n 30 "$OUT/server_rank$i.log" >&2 || true
+      fi
+    fi
+  done
+  if [ "$FAILED" -ne 0 ]; then exit 1; fi
   "$SIM" -c "import json, sys; sys.path[:0] = ['scripts']; from eval_libero import summarize; \
 s = summarize('$OUT', ['libero_spatial', 'libero_object', 'libero_goal', 'libero_10']); \
 json.dump(s, open('$OUT/summary.json', 'w'), indent=2); \
