@@ -35,8 +35,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", required=True, help="checkpoint dir with dataset_stats.json")
     p.add_argument("--plan_ahead", type=int, default=0, help="request each plan K control steps before the current ends")
     p.add_argument("--plan_ahead_prefix", action="store_true", help="forced start: the K committed commands begin the plan")
-    p.add_argument("--suites", default=",".join(("libero_spatial", "libero_object", "libero_goal", "libero_10")))
-    p.add_argument("--max_episodes_per_task", type=int, default=0, help="first N initial states per task (0 = all 50)")
+    p.add_argument("--suites", "--suite", dest="suites",
+                   default=",".join(("libero_spatial", "libero_object", "libero_goal", "libero_10")),
+                   help="comma-separated suite name(s)")
+    p.add_argument("--tasks", "--task", dest="tasks", default="",
+                   help="comma-separated task names or 0-based task indices within each suite")
+    p.add_argument("--max_episodes_per_task", "--episodes", dest="max_episodes_per_task", type=int, default=0,
+                   help="number of episodes per task (0 = all initial states)")
+    p.add_argument("--episode_start", type=int, default=0,
+                   help="starting initial-state index when running a subset of episodes")
+    p.add_argument("--repeat_init_states", action="store_true",
+                   help="wrap around initial states if --episodes exceeds available initial states")
     p.add_argument("--max_tasks_per_suite", type=int, default=0, help="first N tasks per suite (0 = all)")
     p.add_argument("--categories", default="", help="LIBERO-plus only: comma-separated perturbation categories to run")
     p.add_argument("--task_classification", default=None, help="optional path to LIBERO-plus task_classification.json")
@@ -46,6 +55,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--draft", default=None, help="DFlash draft trained for --model (speculative decoding)")
     p.add_argument("--realtime", action="store_true", help="robot keeps running during generation; report control rate")
     p.add_argument("--encoder_graphs", action="store_true", help="server: CUDA graphs for the vision encoder")
+    p.add_argument("--record", action="store_true",
+                   help="save per-step frames/actions, per-request VLM I/O, and rollout video for every episode")
+    p.add_argument("--overwrite", action="store_true",
+                   help="re-run tasks even if results.json already exists in --log_dir")
+    p.add_argument("--list_tasks", action="store_true",
+                   help="print available task indices and names for --suites and exit")
     return p.parse_args()
 
 
@@ -210,14 +225,48 @@ def summarize(log_dir: str, suites: list[str], task_classification: str | None =
     return out
 
 
+def _select_tasks(suite: str, all_tasks: list[str], task_spec: str) -> list[str]:
+    """Resolve comma-separated task names or 0-based indices for ``suite``."""
+    tokens = [tok.strip() for tok in task_spec.split(",") if tok.strip()]
+    if not tokens:
+        return all_tasks
+    selected: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok.isdigit():
+            idx = int(tok)
+            if not (0 <= idx < len(all_tasks)):
+                raise ValueError(f"Task index {idx} out of range for {suite} (0..{len(all_tasks) - 1})")
+            name = all_tasks[idx]
+        elif tok in all_tasks:
+            name = tok
+        else:
+            listing = "\n".join(f"  {i}: {t}" for i, t in enumerate(all_tasks[:20]))
+            more = f"\n  ... ({len(all_tasks)} total)" if len(all_tasks) > 20 else ""
+            raise ValueError(f"Unknown task {tok!r} in suite {suite}. Available tasks:\n{listing}{more}")
+        if name not in seen:
+            seen.add(name)
+            selected.append(name)
+    return selected
+
+
 def main() -> None:
     args = parse_args()
-    from policy.evaluator import Episode, make_env, MAX_STEPS, suite_tasks
+    from policy.evaluator import CONTROL_HZ, Episode, make_env, MAX_STEPS, suite_tasks
     from policy.ipc import PlanClient
+    from policy.recorder import EpisodeRecorder
 
     import numpy as np
 
-    suites = args.suites.split(",")
+    suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+    if args.list_tasks:
+        for s in suites:
+            tasks = suite_tasks(s)
+            print(f"=== {s} ({len(tasks)} tasks) ===")
+            for i, t in enumerate(tasks):
+                print(f"  {i}: {t}")
+        return
+
     name = f"{Path(args.model).resolve().name}_k{args.plan_ahead}{'fs' if args.plan_ahead_prefix else ''}"
     log_dir = args.log_dir or str(REPO / "outputs" / "eval_libero" / name)
     stats = json.loads((Path(args.model) / "dataset_stats.json").read_text())
@@ -235,39 +284,77 @@ def main() -> None:
         tasks = suite_tasks(s)
         if wanted_cats:
             tasks = [t for t in tasks if cls_map.get((s, t), {}).get("category") in wanted_cats]
+        if args.tasks:
+            tasks = _select_tasks(s, tasks, args.tasks)
         if args.max_tasks_per_suite > 0:
             tasks = tasks[: args.max_tasks_per_suite]
         all_pairs.extend((s, t) for t in tasks)
     pairs = all_pairs[rank::world]
 
     os.makedirs(log_dir, exist_ok=True)
-    sock = f"/tmp/rolr_libero_{os.getpid()}.sock"
-    server = start_server(args, gpu, sock, os.path.join(log_dir, f"server_rank{rank}.log"))
-    try:
-        client = PlanClient(sock)
-        for suite, task in pairs:
-            task_dir = os.path.join(log_dir, suite, task)
-            if os.path.exists(os.path.join(task_dir, "results.json")):
-                continue
-            np.random.seed(7)
-            env, init_states, instruction = make_env(suite, task)
-            n = len(init_states) if args.max_episodes_per_task <= 0 else min(args.max_episodes_per_task, len(init_states))
-            outcomes, steps = [], []
-            client.timings = []
-            for i in range(n):
-                ep = Episode(env, client, stats, instruction, args.plan_ahead, args.plan_ahead_prefix, args.realtime)
-                outcomes.append(ep.run(init_states[i], MAX_STEPS[suite]))
-                steps.append([ep.motion_steps, ep.hold_steps, ep.startup_hold_steps])
-                print(f"{suite}/{task} episode {i}: {'success' if outcomes[-1] else 'failure'}", flush=True)
-            env.close()
-            os.makedirs(task_dir, exist_ok=True)
-            with open(os.path.join(task_dir, "results.json"), "w") as f:
-                json.dump({"success": sum(outcomes), "total": len(outcomes), "episodes": outcomes,
-                           "timings": client.timings, **({"steps": steps} if args.realtime else {})}, f)  # fmt: skip
-        client.shutdown()
-    finally:
-        server.terminate()
-        server.wait()
+    todo = [
+        (s, t) for s, t in pairs
+        if args.overwrite or not os.path.exists(os.path.join(log_dir, s, t, "results.json"))
+    ]
+    if todo:
+        sock = f"/tmp/rolr_libero_{os.getpid()}.sock"
+        server = start_server(args, gpu, sock, os.path.join(log_dir, f"server_rank{rank}.log"))
+        try:
+            client = PlanClient(sock, return_prompt=args.record)
+            for suite, task in todo:
+                task_dir = os.path.join(log_dir, suite, task)
+                np.random.seed(7)
+                env, init_states, instruction = make_env(suite, task)
+                n_avail = len(init_states)
+                if args.max_episodes_per_task <= 0:
+                    n = max(0, n_avail - args.episode_start)
+                elif args.repeat_init_states:
+                    n = args.max_episodes_per_task
+                else:
+                    n = min(args.max_episodes_per_task, max(0, n_avail - args.episode_start))
+                outcomes, steps = [], []
+                client.timings = []
+                for i in range(n):
+                    init_idx = (args.episode_start + i) % n_avail
+                    recorder = None
+                    if args.record:
+                        ep_dir = os.path.join(task_dir, "episodes", f"ep_{i:03d}")
+                        recorder = EpisodeRecorder(
+                            out_dir=ep_dir,
+                            suite=suite,
+                            task=task,
+                            episode_idx=i,
+                            instruction=instruction,
+                            stats=stats,
+                            fps=CONTROL_HZ,
+                            extra_meta={
+                                "init_state_idx": int(init_idx),
+                                "model": str(Path(args.model).resolve()),
+                                "plan_ahead": int(args.plan_ahead),
+                                "plan_ahead_prefix": bool(args.plan_ahead_prefix),
+                                "realtime": bool(args.realtime),
+                            },
+                        )
+                    ep = Episode(
+                        env, client, stats, instruction, args.plan_ahead, args.plan_ahead_prefix,
+                        args.realtime, recorder=recorder,
+                    )
+                    outcomes.append(ep.run(init_states[init_idx], MAX_STEPS[suite]))
+                    steps.append([ep.motion_steps, ep.hold_steps, ep.startup_hold_steps])
+                    extra = f" -> {os.path.join(task_dir, 'episodes', f'ep_{i:03d}')}" if args.record else ""
+                    print(
+                        f"{suite}/{task} episode {i} (init={init_idx}): {'success' if outcomes[-1] else 'failure'}{extra}",
+                        flush=True,
+                    )
+                env.close()
+                os.makedirs(task_dir, exist_ok=True)
+                with open(os.path.join(task_dir, "results.json"), "w") as f:
+                    json.dump({"success": sum(outcomes), "total": len(outcomes), "episodes": outcomes,
+                               "timings": client.timings, **({"steps": steps} if args.realtime else {})}, f)  # fmt: skip
+            client.shutdown()
+        finally:
+            server.terminate()
+            server.wait()
 
     summary = summarize(log_dir, suites, args.task_classification)
     with open(os.path.join(log_dir, "summary.json"), "w") as f:

@@ -136,7 +136,7 @@ class Episode:
     do not count toward ``max_steps``."""
 
     def __init__(self, env, client, stats: dict, instruction: str, plan_ahead: int, forced_start: bool,
-                 realtime: bool = False) -> None:  # fmt: skip
+                 realtime: bool = False, recorder=None) -> None:  # fmt: skip
         self.env = env
         self.client = client
         self.instruction = instruction
@@ -159,46 +159,98 @@ class Episode:
         self.holds: dict[int, int] = {}  # plan index -> hold steps still to insert before it
         self.pending_holds: dict[int, int] = {}
         self.motion_steps = self.hold_steps = self.startup_hold_steps = 0
+        self.recorder = recorder
+        self.plan_req_id: int | None = None
+        self.pending_req_id: int | None = None
 
     def run(self, init_state, max_steps: int) -> bool:
         self.env.reset()
         self.obs = self.env.set_init_state(init_state)
         t = 0
-        while t < max_steps + FRAME_SKIP:
-            if t < FRAME_SKIP:
+        sim_step = 0
+        success = False
+        try:
+            while t < max_steps + FRAME_SKIP:
+                if t < FRAME_SKIP:
+                    self._remember()
+                    obs_before = self.obs
+                    eef_p, eef_r = controller_eef_pose(self.env) if self.recorder else (None, None)
+                    action = [0.0] * 6 + [self.grip]
+                    self.obs, reward, done, _ = self.env.step(action)
+                    if self.recorder:
+                        self.recorder.on_step(
+                            sim_step=sim_step, t=t, phase="settle", obs=obs_before,
+                            eef_pos=eef_p, eef_rotvec=eef_r,
+                            setpoint_pos=self.set_p, setpoint_rotvec=self.set_r, grip=self.grip,
+                            action=action, reward=reward, done=done,
+                            plan_request_id=self.plan_req_id, plan_step_k=None, plan_len=None,
+                            request_ids=[],
+                        )
+                    sim_step += 1
+                    t += 1
+                    continue
+                step_reqs: list[int] = []
+                if self.pending is not None and self._needs_plan():
+                    self._switch_to_pending()
+                if self._needs_plan():
+                    req_id = self._request(sim_step=sim_step, t=t)
+                    if req_id is not None:
+                        step_reqs.append(req_id)
+                if self.plan_ahead and self.pending is None and self.plan is not None and self._remaining() <= self.plan_ahead:
+                    req_id = self._request(ahead=True, sim_step=sim_step, t=t)
+                    if req_id is not None:
+                        step_reqs.append(req_id)
+                hold = self._hold_now()
                 self._remember()
-                self.obs, _, _, _ = self.env.step([0.0] * 6 + [self.grip])
+                obs_before = self.obs
+                eef_p, eef_r = controller_eef_pose(self.env) if self.recorder else (None, None)
+                plan_step_k = None if hold else self.k
+                plan_len = len(self.plan) if self.plan is not None else None
+                action = [0.0] * 6 + [self.grip] if hold else self._next_action()
+                self.obs, reward, done, _ = self.env.step(action)
+                if self.recorder:
+                    self.recorder.on_step(
+                        sim_step=sim_step, t=t, phase="hold" if hold else "motion", obs=obs_before,
+                        eef_pos=eef_p, eef_rotvec=eef_r,
+                        setpoint_pos=self.set_p, setpoint_rotvec=self.set_r, grip=self.grip,
+                        action=action, reward=reward, done=done,
+                        plan_request_id=self.plan_req_id, plan_step_k=plan_step_k, plan_len=plan_len,
+                        request_ids=step_reqs,
+                    )
+                sim_step += 1
+                if hold:
+                    if self.motion_steps:
+                        self.hold_steps += 1
+                    else:
+                        self.startup_hold_steps += 1
+                    # holds do not use up the episode: undo robosuite's horizon count
+                    self.env.env.timestep -= 1
+                    self.env.env.done = False
+                    if done:
+                        success = True
+                        return True
+                    continue
                 t += 1
-                continue
-            if self.pending is not None and self._needs_plan():
-                self._switch_to_pending()
-            if self._needs_plan():
-                self._request()
-            if self.plan_ahead and self.pending is None and self.plan is not None and self._remaining() <= self.plan_ahead:
-                self._request(ahead=True)
-            hold = self._hold_now()
-            self._remember()
-            self.obs, _, done, _ = self.env.step([0.0] * 6 + [self.grip] if hold else self._next_action())
-            if hold:
-                if self.motion_steps:
-                    self.hold_steps += 1
-                else:
-                    self.startup_hold_steps += 1
-                # holds do not use up the episode: undo robosuite's horizon count
-                self.env.env.timestep -= 1
-                self.env.env.done = False
+                self.motion_steps += 1
+                self.since += 1
+                if self.pending is not None:
+                    self.pending_age += 1
                 if done:
+                    success = True
                     return True
-                continue
-            t += 1
-            self.motion_steps += 1
-            self.since += 1
-            if self.pending is not None:
-                self.pending_age += 1
-            if done:
-                return True
-            self._maybe_prefetch()
-        return False
+                self._maybe_prefetch()
+            return False
+        finally:
+            if self.recorder:
+                self.recorder.finish(
+                    success=success,
+                    final_obs=self.obs,
+                    final_sim_step=sim_step,
+                    eef_pose=controller_eef_pose(self.env),
+                    motion_steps=self.motion_steps,
+                    hold_steps=self.hold_steps,
+                    startup_hold_steps=self.startup_hold_steps,
+                )
 
     def _hold_now(self) -> bool:
         """Real-time: hold this step if the next plan step has not been generated yet."""
@@ -226,7 +278,7 @@ class Episode:
             out.append(self.past[-back] if len(self.past) >= back else (self.past[0] if self.past else self.obs))
         return out
 
-    def _request(self, ahead: bool = False) -> None:
+    def _request(self, ahead: bool = False, sim_step: int = 0, t: int = 0) -> int | None:
         images = obs_images([*self._history_obs(), self.obs])
         prefix = self._forced_start_text() if ahead and self.forced_start else ""
         committed = min(self.plan_ahead, self._remaining()) if ahead else 0  # steps the robot runs meanwhile
@@ -240,16 +292,42 @@ class Episode:
             sched = plan_codec.hold_schedule(text, len(prefix), self.client.last_marks, committed, len(plan),
                                              1.0 / CONTROL_HZ)  # fmt: skip
             holds = {committed + i: h for i, h in enumerate(sched) if h}
+        req_id = None
+        if self.recorder:
+            reply = getattr(self.client, "last_reply", {})
+            timing = self.client.timings[-1] if getattr(self.client, "timings", None) else {}
+            req_id = self.recorder.on_request(
+                sim_step=sim_step,
+                t=t,
+                ahead=ahead,
+                committed_steps=committed,
+                images=images,
+                instruction=self.instruction,
+                prefix=prefix,
+                reply=reply,
+                full_plan_text=text,
+                anchor_pos=self.set_p,
+                anchor_rotvec=self.set_r,
+                anchor_grip=self.grip,
+                plan=plan,
+                holds=holds,
+                timing=timing,
+            )
         if ahead:
             self.pending, self.pending_age, self.pending_holds = plan, 0, holds
+            self.pending_req_id = req_id
         else:
             self.plan, self.k, self.since, self.holds = plan, 0, 0, holds
+            self.plan_req_id = req_id
+        return req_id
 
     def _switch_to_pending(self) -> None:
         """The plan-ahead plan was anchored at the setpoint `pending_age` steps ago: continue it from that index."""
         lead = self.pending_age
         self.plan, self.k, self.since, self.holds = self.pending, lead, lead, self.pending_holds
+        self.plan_req_id = self.pending_req_id
         self.pending, self.pending_age, self.pending_holds = None, 0, {}
+        self.pending_req_id = None
 
     def _forced_start_text(self) -> str:
         """The current plan's next min(K, remaining) commands, anchored at the current setpoint, as plan text."""

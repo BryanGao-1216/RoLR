@@ -46,11 +46,13 @@ def recv_msg(sock: socket.socket) -> tuple[dict, list[bytes]]:
 class PlanClient:
     """One plan request per call: raw RGB images, instruction and optional forced start."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, return_prompt: bool = False) -> None:
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.connect(path)
+        self.return_prompt = bool(return_prompt)
         self.timings: list[dict] = []
         self.last_marks: list = []
+        self.last_reply: dict = {}
 
     def _call(self, header: dict, images) -> dict:
         rgb = [im.convert("RGB") for im in images]
@@ -61,7 +63,10 @@ class PlanClient:
     def plan(self, images, instruction: str, prefix: str = "") -> str:
         """Plan text including ``prefix``; appends the call's timing to ``timings``."""
         t0 = time.perf_counter()
-        reply = self._call({"op": "generate", "instruction": instruction, "prefix": prefix}, images)
+        req = {"op": "generate", "instruction": instruction, "prefix": prefix}
+        if self.return_prompt:
+            req["return_prompt"] = True
+        reply = self._call(req, images)
         entry = {
             "round_trip_s": time.perf_counter() - t0,
             "seconds": reply["seconds"],
@@ -75,6 +80,7 @@ class PlanClient:
             entry["think_tokens"] = reply.get("think_tokens", 0)
         self.timings.append(entry)
         self.last_marks = reply.get("marks", [])
+        self.last_reply = reply
         return prefix + reply["text"]
 
     def prefetch(self, images) -> None:

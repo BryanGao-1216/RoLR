@@ -158,7 +158,8 @@ class Engine:
 
         if self.think_first:
             base = self._base_prompt(header["instruction"], len(imgs))
-            think_req = {"prompt": base + "<think>\n", "multi_modal_data": mm_data}
+            think_prompt = base + "<think>\n"
+            think_req = {"prompt": think_prompt, "multi_modal_data": mm_data}
             think_out = self.llm.generate([think_req], self.think_params, use_tqdm=False)[0].outputs[0]
             think_seconds = time.perf_counter() - t0
             think_body = plan_codec.strip_think_tags(think_out.text)
@@ -167,7 +168,7 @@ class Engine:
             action_prompt = f"{base}<think>\n{think_body}\n</think>\n<action>\n{prefix}"
             action_req = {"prompt": action_prompt, "multi_modal_data": mm_data}
             text, action_tokens, first_kf, marks, finish = self._stream_action(action_req, prefix, t0)
-            return {
+            out = {
                 "text": text,
                 "think": think_body,
                 "seconds": time.perf_counter() - t0,
@@ -179,14 +180,23 @@ class Engine:
                 "marks": marks,
                 "finish": finish,
             }
+            if header.get("return_prompt"):
+                out["prompt"] = action_prompt
+                out["think_prompt"] = think_prompt
+                out["action_prompt"] = action_prompt
+            return out
 
+        prompt = self._prompt(header["instruction"], len(imgs)) + prefix
         request = {
-            "prompt": self._prompt(header["instruction"], len(imgs)) + prefix,
+            "prompt": prompt,
             "multi_modal_data": mm_data,
         }
         text, tokens, first_kf, marks, finish = self._stream_action(request, prefix, t0)
-        return {"text": text, "seconds": time.perf_counter() - t0, "first_keyframe_s": first_kf, "tokens": tokens,
-                "marks": marks, "finish": finish}
+        out = {"text": text, "seconds": time.perf_counter() - t0, "first_keyframe_s": first_kf, "tokens": tokens,
+               "marks": marks, "finish": finish}
+        if header.get("return_prompt"):
+            out["prompt"] = prompt
+        return out
 
     def prefetch(self, header: dict, blobs: list[bytes]) -> dict:
         """Run the vision encoder on future history frames so the later request finds them in vLLM's encoder cache."""
