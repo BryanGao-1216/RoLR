@@ -44,7 +44,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 DEFAULT_DATASET = "/home/gaowenbin/workspace/datasets/libero"
-DEFAULT_BASE_9B = "/home/gaowenbin/workspace/base_models/Qwen3.5-9B"
+DEFAULT_BASE_9B = "/data2/gaowenbin/workspace/base_models/Qwen3.5-9B"
 
 
 def build_parser() -> argparse.ArgumentParser:
