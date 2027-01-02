@@ -25,10 +25,10 @@ forced_start_prob: 0.5
 use_reasoning: true
 reasoning_column: reasoning
 reasoning_order: action_first
-think_loss_weight: 0.1
+think_loss_weight: 1.0
 
-output_dir: /home/gaowenbin/workspace/trained_models/rolr_libero_qwen35_0.8b_think_loss_0.1
-run_name: rolr_libero_qwen35_0.8b_think_loss_0.1
+output_dir: /home/gaowenbin/workspace/trained_models/rolr_libero_qwen35_0.8b
+run_name: rolr_libero_qwen35_0.8b
 swanlab_project: RoLR
 max_steps: 5000
 per_device_train_batch_size: 24
